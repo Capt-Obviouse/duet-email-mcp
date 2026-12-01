@@ -55,7 +55,7 @@ HIDDEN_CSS = """
 <p>VISIBLE_BODY please see the attached invoice.</p>
 <p style="opacity:0.5">VISIBLE_HALF_OPACITY</p>
 <p style="font-size:12px">VISIBLE_NORMAL_FONT</p>
-<p style="max-height:0">VISIBLE_NO_OVERFLOW_HIDDEN</p>
+<p style="max-height:0">VISIBLE_NO_OVERFLOW_RULE</p>
 <p>VISIBLE_SIGNOFF Thanks</p>
 </body></html>
 """

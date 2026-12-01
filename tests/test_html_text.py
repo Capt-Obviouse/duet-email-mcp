@@ -26,7 +26,7 @@ def test_every_hiding_trick_is_dropped_and_visible_text_kept():
     text = visible(hm.HIDDEN_CSS)
     assert HIDDEN.findall(text) == []
     for word in ("VISIBLE_GREETING", "VISIBLE_BODY", "VISIBLE_HALF_OPACITY", "VISIBLE_NORMAL_FONT",
-                 "VISIBLE_NO_OVERFLOW_HIDDEN", "VISIBLE_SIGNOFF"):
+                 "VISIBLE_NO_OVERFLOW_RULE", "VISIBLE_SIGNOFF"):
         assert word in text
 
 

@@ -188,6 +188,10 @@ def sanitize_header(value: str | None, max_chars: int = HEADER_MAX) -> str | Non
     return text or None
 
 
+_NAME_DROP = re.compile(r'[<>"]')
+_NAME_QUOTE = re.compile(r"[@,;:]")
+
+
 @dataclass(frozen=True)
 class Mailbox:
     name: str | None
@@ -196,7 +200,12 @@ class Mailbox:
     def display(self, max_chars: int = HEADER_MAX) -> str | None:
         name, addr = self.name, self.address
         if name and addr and name.lower() != addr.lower():
-            text = f"{name} <{addr}>"
+            # A display name holding its own "<boss@example.com>" is a classic spoof: angle
+            # brackets and quotes go, and a name with address-like punctuation is quoted.
+            name = _NAME_DROP.sub("", name).strip()
+            if _NAME_QUOTE.search(name):
+                name = f'"{name}"'
+            text = f"{name} <{addr}>" if name else addr
         else:
             text = addr or name
         return cap(text, max_chars) if text else None
@@ -323,19 +332,17 @@ def parse_headers(raw: bytes | str) -> HeaderFields:
     except Exception:  # noqa: BLE001
         return HeaderFields()
 
-    def get(name: str) -> str | None:
-        try:
-            value = msg.get(name)
-        except Exception:  # noqa: BLE001
-            return None
-        return None if value is None else str(value)
+    # raw_items() gives the stored values untouched; get() would wrap raw 8-bit values in an
+    # "unknown-8bit" Header and lose the text that _fix_8bit can recover.
+    first: dict[str, str] = {}
+    try:
+        for name, value in msg.raw_items():
+            first.setdefault(name.lower(), str(value))
+    except Exception:  # noqa: BLE001
+        return HeaderFields()
 
-    def get_first_of_all(name: str) -> str | None:
-        try:
-            values = msg.get_all(name) or []
-        except Exception:  # noqa: BLE001
-            return None
-        return str(values[0]) if values else None
+    def get(name: str) -> str | None:
+        return first.get(name.lower())
 
     from_boxes = _mailboxes(get("From"))
     reply_boxes = _mailboxes(get("Reply-To"))
@@ -350,7 +357,7 @@ def parse_headers(raw: bytes | str) -> HeaderFields:
         date=sanitize_date(get("Date")),
         message_id=sanitize_message_id(get("Message-ID")),
         reply_to_differs=bool(reply_addrs) and reply_addrs != from_addrs,
-        auth=auth_summary(get_first_of_all("Authentication-Results")),
+        auth=auth_summary(get("Authentication-Results")),  # topmost only
     )
 
 
