@@ -9,7 +9,7 @@ value (section 7.5). Rules:
   characters are stripped, the text is NFC-normalised and length-capped.
 - Accounts are aliases, folders the closed set of logical names, numbers bounded integers (a
   bool is not an integer), dates strict ``YYYY-MM-DD``.
-- Draft recipients are plain addresses only: display names are dropped, at most 10 across ``to``
+- Draft recipients are plain addresses only (bare or ``Name <addr>``): display names are dropped, at most 10 across ``to``
   and ``cc``; the draft body keeps newlines and tabs but loses every invisible character, so a
   draft cannot carry hidden text (the Tags-block channel) to its recipient.
 """
@@ -20,7 +20,6 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from datetime import date
-from email.utils import getaddresses
 
 from .accounts import LOGICAL_FOLDERS, is_address, is_alias
 from .backend import SearchCriteria
@@ -166,18 +165,20 @@ def offset(value: object, argument: str = "offset") -> int:
 # ------------------------------------------------------------------ create_draft (7.4)
 
 
+_NAMED_ADDRESS = re.compile(r"([^<>]*)<([^<>]*)>")
+
+
 def _recipient(value: object, argument: str) -> str:
-    """One address; a display name is accepted and dropped. Groups and lists are not one address."""
+    """One address, bare or as ``Name <addr>``; the name is dropped. Nothing else is accepted
+    (no groups, lists, comments or source routes), so what the operator sees is what is used."""
     if not isinstance(value, str) or len(value) > 512 or _has_line_control(value):
         raise InvalidArgument(argument=argument)
     text = strip_invisible(value).strip()
-    try:
-        pairs = getaddresses([text])
-    except Exception:  # noqa: BLE001 - malformed input of any kind is just invalid
-        raise InvalidArgument(argument=argument) from None
-    if len(pairs) != 1 or not is_address(pairs[0][1]):
+    named = _NAMED_ADDRESS.fullmatch(text)
+    address = named.group(2).strip() if named else text
+    if not is_address(address):
         raise InvalidArgument(argument=argument)
-    return pairs[0][1]
+    return address
 
 
 def _recipient_list(value: object, argument: str) -> list[str]:
