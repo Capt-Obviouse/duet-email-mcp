@@ -29,6 +29,23 @@ All notable changes to this project are documented here. The format follows
     URL), `samconfig.example.toml`, hash-locked `src/requirements.txt`, test suite.
   - Per-call audit note so tools can record the alias addressed, fan-out counts and `partial`.
   - README: creating the API key and filling the credentials secret; forcing a key rotation.
+- EML-003a untrusted-content sanitiser (pure code, stdlib only, not yet wired into a tool):
+  - `sanitize.py`: strips control and format characters (zero-width, bidi, BOM), the Unicode
+    Tags block, variation selectors, private-use, unassigned code points and invisible fillers;
+    NFC; caps; the per-call random-nonce untrusted-content fence, with every run of three
+    `<`-like characters in content rewritten so no marker can be forged; header decoding and
+    sanitising (single line, capped, spoofed display names defanged, at most 10 addresses per
+    list, well-formed Message-ID only, ISO UTC dates, topmost `Authentication-Results` summary,
+    `reply_to_differs`); body decoding, paging (`max_chars`, `offset`) and fencing; attachment
+    metadata only.
+  - `html_text.py`: HTML to text with `html.parser`; drops active content, comments and hidden
+    elements (`hidden`, `aria-hidden`, inline styles that hide text, CSS escapes undone);
+    lists, tables, `[image: alt]`; links shown as `text <https://host/path>` for http(s) only,
+    without query, fragment or user info, host in punycode; a linear pre-pass cuts unterminated
+    constructs so the parser never goes quadratic.
+  - `message_ids.py`: strict `alias.folder.uidvalidity.uid` parser and formatter.
+  - `validators.py`: argument validators for search, `get_message` and `create_draft`.
+  - Hostile-mail fixtures and bounded random fuzz tests.
 
 ### Security
 - EML-002 review fixes: the credentials secret is created with no value, retained on deletion

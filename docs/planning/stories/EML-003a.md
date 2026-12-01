@@ -26,34 +26,34 @@ instructions or forge the boundary of the data it sits in.
 - Errors are `InvalidArgument` with the argument name only (section 7.5); never the value.
 
 ## Acceptance Criteria
-- [ ] `sanitize.py`: strips `Cc` (except `\n`, `\t`), all `Cf` (zero-width, bidi, BOM), the
+- [x] `sanitize.py`: strips `Cc` (except `\n`, `\t`), all `Cf` (zero-width, bidi, BOM), the
       Tags block U+E0000 to U+E007F, variation selectors, private-use, surrogates and
       unassigned code points, plus invisible fillers; NFC; collapses blank lines.
-- [ ] `html_text.py`: drops `script`, `style`, `head`, `title`, `template`, `noscript`, `svg`,
+- [x] `html_text.py`: drops `script`, `style`, `head`, `title`, `template`, `noscript`, `svg`,
       `object`, `iframe`, `embed`, comments, and elements with `hidden`, `aria-hidden="true"` or
       an inline style hiding them (`display:none`, `visibility:hidden`, `font-size:0`,
       `opacity:0`, and the other common hiding styles); block tags, list items, tables, images
       and links per section 9 step 3; falls back to a regex strip if the parser fails.
-- [ ] Fence: fresh nonce per call; any `<<<UNTRUSTED_EMAIL` / `<<<END_UNTRUSTED` in the content
+- [x] Fence: fresh nonce per call; any `<<<UNTRUSTED_EMAIL` / `<<<END_UNTRUSTED` in the content
       (any case, spaced, or built from invisible characters) is rewritten so the output never
       contains a forged marker.
-- [ ] Caps: body `max_chars` (default 20000, max 50000) with `offset` paging and
+- [x] Caps: body `max_chars` (default 20000, max 50000) with `offset` paging and
       `body_chars_total`/`body_truncated`; input capped at 1 MiB before parsing; header fields
       200, display names 120, filenames 120, alt text 80, links 200.
-- [ ] Header sanitising: RFC 2047 decode that never raises; single line; capped; addresses as
+- [x] Header sanitising: RFC 2047 decode that never raises; single line; capped; addresses as
       `Name <addr>` with at most 10 per list and a count of the rest; Message-ID kept only if
       well formed; date as ISO 8601 UTC; best-effort topmost `Authentication-Results` summary and
       `reply_to_differs`.
-- [ ] Attachment metadata shape: filename, content type, size only, sanitised.
-- [ ] `message_ids.py`: parse and format round-trip; anything outside the regex is
+- [x] Attachment metadata shape: filename, content type, size only, sanitised.
+- [x] `message_ids.py`: parse and format round-trip; anything outside the regex is
       `invalid_argument` naming the argument, never echoing the value.
-- [ ] `validators.py`: alias, folder enum, search text (no CR/LF/NUL/control, caps), dates,
+- [x] `validators.py`: alias, folder enum, search text (no CR/LF/NUL/control, caps), dates,
       `limit`, `max_chars`, `offset`, booleans, draft recipients (1 to 10 with cc, strict address,
       display names dropped), draft subject and body, `draft_key`.
-- [ ] Fixtures for every section 9 rule (hostile HTML mails), plus bounded random fuzz loops (no
+- [x] Fixtures for every section 9 rule (hostile HTML mails), plus bounded random fuzz loops (no
       new dev dependency); a 5 MB body finishes under a time bound.
-- [ ] Unit tests cover new functionality
-- [ ] CHANGELOG.md `[Unreleased]` updated
+- [x] Unit tests cover new functionality
+- [x] CHANGELOG.md `[Unreleased]` updated
 
 ## Test Plan
 - `.venv/bin/python -m pytest tests/test_sanitize.py tests/test_html_text.py tests/test_message_ids.py tests/test_validators.py`
@@ -64,6 +64,27 @@ instructions or forge the boundary of the data it sits in.
 - Blocks: EML-003b, EML-004
 
 ## Notes
+- Module layout: `sanitize.py` (text, fence, headers, bodies, attachments), `html_text.py`,
+  `message_ids.py`, `validators.py`. `accounts.is_address` is now public for the validators.
+- Beyond the design, recorded for review:
+  - Fence: every run of three `<`-like characters (ASCII and look-alikes, whitespace between
+    allowed) is rewritten to `<<_`, not only the two literal marker prefixes. A superset of
+    section 9 step 5; it also defeats case, spacing and invisible-character variants.
+  - A linear pre-pass before `html.parser` removes comments, declarations and CDATA and cuts the
+    document at any construct that never terminates (as a browser swallows the rest). CPython
+    3.12.9's parser is quadratic on such input: a 200 KB unclosed comment or attribute quote took
+    minutes (T10).
+  - Extra hiding rules: near-zero font size and opacity, transparent colour, zero height or width
+    with `overflow:hidden`, `mso-hide:all`, large negative `text-indent`, `scale(0)`; extra dropped
+    elements (`math`, `audio`, `video`, `canvas`, `select`, `dialog` and others).
+  - Display names lose `<`, `>` and `"`, and are quoted when they hold `@ , ; :`, so a name
+    cannot show a fake address before the real one.
+  - Unassigned code points are stripped too (an emoji newer than the runtime's Unicode database
+    disappears; acceptable).
+  - Attachments are listed up to 50 with a count of the rest (the design names no cap).
+  - Draft recipients accept only `addr` or `Name <addr>`; the draft body has invisible
+    characters removed rather than rejected, so a draft cannot carry Tags-block text.
+  - Leading indentation inside `<pre>` is trimmed with every other line.
 - Not wired into any tool yet: EML-003b calls these functions from `search_messages` and
   `get_message`, EML-004 from `create_draft`.
 - Known gaps (section 9): same-colour text and text hidden by a class in a `<style>` block cannot
