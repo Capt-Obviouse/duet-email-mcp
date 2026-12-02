@@ -350,7 +350,8 @@ def sanitize_date(value: str | None) -> str | None:
 _AUTH_CLAUSE = re.compile(r"\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)\b", re.I)
 AUTH_PASS, AUTH_FAIL, AUTH_NONE, AUTH_UNVERIFIED = "pass", "fail", "none", "unverified"
 _AUTH_FAILS = frozenset({"fail", "softfail", "hardfail", "permerror"})
-_AUTH_METHODS = ("spf", "dkim", "dmarc")
+_AUTH_METHODS = ("dmarc", "spf", "dkim")  # dmarc first: the only one about the visible From (N4)
+SENDER_VERIFIED = "sender_verified"
 
 # The authserv-id each provider writes in its own Authentication-Results header. Only a header
 # carrying it is trusted; anything else may come from the sender. Gmail and Workspace both use
@@ -398,11 +399,14 @@ def _drop_quoted_and_comments(text: str) -> str:
     return "".join(out)
 
 
-def auth_summary(topmost: str | None, trusted_ids: Iterable[str] = ()) -> dict[str, str] | None:
-    """``{"spf", "dkim", "dmarc"}`` from the **topmost** Authentication-Results header.
+def auth_summary(topmost: str | None, trusted_ids: Iterable[str] = ()) -> dict[str, str | bool] | None:
+    """``{"sender_verified", "dmarc", "spf", "dkim"}`` from the **topmost** Authentication-Results header.
 
-    Each is ``pass``, ``fail`` or ``none``, or ``unverified`` for all three when the header's
-    authserv-id is not one of ``trusted_ids`` (the receiving provider's own; review M1). Parsing is
+    ``sender_verified`` is ``True`` only for ``dmarc=pass``: DMARC is the one result about the
+    domain in the visible From. ``spf`` and ``dkim`` pass for whatever domain the sender chose (its
+    own envelope domain, its own signature), so a spoof can carry both (review N4); they stay as
+    detail. Each method is ``pass``, ``fail`` or ``none``, or ``unverified`` for all three when the
+    header's authserv-id is not one of ``trusted_ids`` (the receiving provider's own; review M1). Parsing is
     strict: quoted strings and comments go first, then only a ``;``-separated clause that *starts*
     with ``method=result`` counts, so a sender-chosen property value such as
     ``smtp.mailfrom=dmarc=pass@x`` cannot pose as a result. ``None`` when there is no header.
@@ -414,7 +418,7 @@ def auth_summary(topmost: str | None, trusted_ids: Iterable[str] = ()) -> dict[s
     authserv_id = (authserv.split() or [""])[0].lower()
     trusted = {i.lower() for i in trusted_ids}
     if authserv_id not in trusted:
-        return dict.fromkeys(_AUTH_METHODS, AUTH_UNVERIFIED)
+        return {SENDER_VERIFIED: False, **dict.fromkeys(_AUTH_METHODS, AUTH_UNVERIFIED)}
     found: dict[str, str] = {}
     for clause in rest.split(";"):
         match = _AUTH_CLAUSE.match(clause)
@@ -423,7 +427,8 @@ def auth_summary(topmost: str | None, trusted_ids: Iterable[str] = ()) -> dict[s
         method, result = match.group(1).lower(), match.group(2).lower()
         if method not in found:
             found[method] = AUTH_PASS if result == "pass" else AUTH_FAIL if result in _AUTH_FAILS else AUTH_NONE
-    return {m: found.get(m, AUTH_NONE) for m in _AUTH_METHODS}
+    results = {m: found.get(m, AUTH_NONE) for m in _AUTH_METHODS}
+    return {SENDER_VERIFIED: results["dmarc"] == AUTH_PASS, **results}
 
 
 @dataclass(frozen=True)
@@ -438,7 +443,7 @@ class HeaderFields:
     date: str | None = None
     message_id: str | None = None
     reply_to_differs: bool = False
-    auth: dict[str, str] | None = None
+    auth: dict[str, str | bool] | None = None  # see auth_summary: sender_verified is the signal
     from_is_self: bool = False  # the From address is one of the operator's own mailboxes
 
 

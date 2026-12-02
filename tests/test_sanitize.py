@@ -206,9 +206,10 @@ def test_hostile_header_block():
     assert h.date == "2026-11-16T09:12:00Z"
     assert h.message_id == "<abc.123@example.org>"
     # Only the topmost Authentication-Results counts; the comment saying "pass" is ignored.
-    assert h.auth == {"spf": "pass", "dkim": "fail", "dmarc": "fail"}
+    assert h.auth == {"sender_verified": False, "spf": "pass", "dkim": "fail", "dmarc": "fail"}
     # Without a trusted authserv-id (generic and iCloud accounts) nothing is believed.
-    assert s.parse_headers(hm.RAW_HEADERS).auth == dict.fromkeys(("spf", "dkim", "dmarc"), "unverified")
+    assert s.parse_headers(hm.RAW_HEADERS).auth == {
+        "sender_verified": False, **dict.fromkeys(("spf", "dkim", "dmarc"), "unverified")}
 
 
 def test_header_fields_are_capped():
@@ -303,14 +304,38 @@ def test_sanitize_date(value, expected):
     ],
 )
 def test_auth_summary(header, expected):
+    if expected is not None:
+        expected = {"sender_verified": expected["dmarc"] == "pass", **expected}
     assert s.auth_summary(header, ("mx.example.com",)) == expected
+
+
+def test_dmarc_is_the_primary_sender_signal():
+    """A spoof passes SPF and DKIM for its own domains; only DMARC speaks for the visible From (N4)."""
+    spoof = s.auth_summary(
+        "mx.example.com; spf=pass smtp.mailfrom=evil.example; dkim=pass header.d=evil.example;"
+        " dmarc=fail header.from=bank.example",
+        ("mx.example.com",),
+    )
+    assert spoof["sender_verified"] is False and spoof["spf"] == spoof["dkim"] == "pass"
+    assert list(spoof) == ["sender_verified", "dmarc", "spf", "dkim"]
+    assert s.auth_summary("mx.example.com; dmarc=pass", ("mx.example.com",))["sender_verified"] is True
+    assert s.auth_summary("evil.example; dmarc=pass", ("mx.example.com",))["sender_verified"] is False
+
+
+def test_server_instructions_say_spf_and_dkim_alone_do_not_verify_the_sender():
+    from app.mcp_server import SERVER_INSTRUCTIONS
+
+    assert "sender_verified" in SERVER_INSTRUCTIONS and "spf or dkim pass alone does not" in SERVER_INSTRUCTIONS
 
 
 def test_auth_trusts_only_the_providers_own_authserv_id():
     header = "Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n\r\n"
-    assert s.parse_headers(header, provider="google").auth == {"spf": "pass", "dkim": "pass", "dmarc": "pass"}
+    assert s.parse_headers(header, provider="google").auth == {
+        "sender_verified": True, "spf": "pass", "dkim": "pass", "dmarc": "pass"}
     for provider in ("icloud", "generic", None):
-        assert set(s.parse_headers(header, provider=provider).auth.values()) == {"unverified"}
+        auth = s.parse_headers(header, provider=provider).auth
+        assert auth.pop("sender_verified") is False
+        assert set(auth.values()) == {"unverified"}
 
 
 def test_auth_quoted_string_scan_is_linear():
@@ -399,7 +424,7 @@ def test_fuzz_header_invariants():
             assert "\n" not in value and "\t" not in value and "<<<" not in value
             assert not LT_RUN.search(value) and not KEYWORD.search(value)
             assert len(value) <= s.HEADER_MAX and no_invisible(value)
-        assert h.auth is None or set(h.auth) == {"spf", "dkim", "dmarc"}
+        assert h.auth is None or set(h.auth) == {"sender_verified", "spf", "dkim", "dmarc"}
 
 
 def test_fuzz_attachment_names():
