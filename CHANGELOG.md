@@ -55,6 +55,33 @@ All notable changes to this project are documented here. The format follows
   unconfigured; every 503 has the same generic body; malformed accounts or client-limits of any
   shape deny, log once and are cached; the function role writes only to its own log group; the
   log group is retained; responses carry `nosniff` and `no-store`.
+- EML-003a review fixes (sanitiser, not yet wired into a tool):
+  - Every sanitiser step is linear: trailing blanks are trimmed per line (a 256 KiB run of
+    spaces took over a minute), comment terminators are found with one search, end tags and
+    implicit closes use a per-name index of open elements, plain tags are pre-scanned in bulk,
+    parsing stops once nesting overflows; HTML is cut at 256 KiB before parsing. Timing tests
+    cover each shape and a combined worst case at the fetch cap.
+  - More hidden text is dropped: off-screen positioning, margins and `translate`, `clip` and
+    `clip-path` that leave nothing, 1px boxes with `overflow:hidden`, fonts under 3px, closed
+    `<details>` beyond the first `<summary>`, `<rp>`, alt text of images of 2px or less; link
+    paths are shown up to 24 characters.
+  - HTML is read closer to a browser: an unclosed `<head>` no longer blanks the mail; `<p>` and
+    `<li>` close implicitly, so a hidden paragraph cannot hide the next one.
+  - The fence keyword (`UNTRUSTED` `EMAIL` `CONTENT` in any case, spacing, accents or look-alike
+    letters) and more `<` look-alikes (`«`, `《`, `≪`, `⟪`, `<` with combining marks) are
+    neutralised in content; the open marker and the server instructions say only markers with
+    the call's nonce are real.
+  - `Authentication-Results` is trusted only from the provider's own authserv-id
+    (`mx.google.com` for Google accounts; none yet for iCloud and generic accounts, shown as
+    `unverified`) and parsed strictly, so a sender-chosen property value cannot pose as a result.
+  - Links: backslashes are read as `/`, as browsers do, so the shown host is the real one;
+    numeric IPv4 forms are normalised and IPv6 keeps its brackets.
+  - Header text has tight caps (subject 150, shown mailbox 120 with the name cut and never the
+    address, display name 64, filename 80) and `untrusted_metadata` groups it under one
+    `untrusted` key; Message-ID is never shown. `from_is_self` flags mail claiming the operator's
+    own address.
+  - Body charsets come from an allowlist (UTF-7, HZ and other escape codecs are read as UTF-8);
+    draft recipients with `%` or `!` in the local part are rejected.
 
 ### Changed
 - Recorded the EML-001 operator decisions (2026-11-19): optional reuse of an existing Cognito pool via `ExistingUserPoolId`, draft-only (no send tool planned), one JSON secret for credentials.

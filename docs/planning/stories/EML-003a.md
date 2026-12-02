@@ -87,5 +87,63 @@ instructions or forge the boundary of the data it sits in.
   - Leading indentation inside `<pre>` is trimmed with every other line.
 - Not wired into any tool yet: EML-003b calls these functions from `search_messages` and
   `get_message`, EML-004 from `create_draft`.
-- Known gaps (section 9): same-colour text and text hidden by a class in a `<style>` block cannot
-  be detected without a renderer; the fence and the server instructions cover them.
+- Known gaps (section 9): same-colour text (white on white), text hidden by a class in a
+  `<style>` block, and `line-height:0` tricks cannot be detected without a renderer; nor can every
+  place where a browser's tree differs from this parser's stack (formatting elements a browser
+  re-opens after a misnested end tag, foster-parented table content). The fence and the server
+  instructions cover them.
+
+### Review fixes (QA and Security, 2026-12-01)
+- DoS (QA B1, W1; Security H1): trailing blanks trimmed per line (no `[ \t]+\n` regex);
+  comment end found with one `--!?>` search; open elements indexed by name, so a stray end tag
+  is O(1) and implicit closes never scan; plain tags pre-scanned in bulk; parsing stops at the
+  nesting cap; HTML cut at 256 KiB before parsing; `Authentication-Results` quoted strings and
+  comments removed by a hand-written scan. Worst cases at 256 KiB went from over 60 s (spaces),
+  9.5 s (comments) and 4.9 s (end tags over a deep stack) to under 1.1 s. Tests time each
+  shape and a combined body at the fetch cap (1 s plain, 3 s HTML: the stdlib parser alone needs
+  about 0.9 s for 256 KiB of tags on a loaded box) and check n vs 4n scaling.
+- Hidden text (QA W2, Security M3): off-screen `left/top/right/bottom` on positioned elements,
+  large negative margins and `translate`, empty `clip:rect`, `clip-path` that clips everything,
+  boxes of 1px or less with `overflow:hidden`, fonts under 3px, closed `<details>` beyond the
+  first `<summary>`, `<rp>`, alt text of images of 2px or less; link paths shown up to 24
+  characters.
+- HTML structure (QA W3): an unclosed `<head>` closes at the first body element; `<p>` and `<li>`
+  close implicitly as in HTML (scope respected), except when a hidden formatting element a
+  browser would re-open sits above them (kept hidden, fail safe). `<table>` does not close `<p>`
+  (quirks mode, which most mail is in).
+- Caps (QA W4, W6; Security M6): `SEARCH_*` constants removed; subject 150, a shown mailbox 120
+  (`FROM_MAX`) with the display name cut and never the address, display name 64, filename 80.
+- Header-derived text (Security M6), decision: not fenced, but grouped by
+  `sanitize.untrusted_metadata(fields, attachments)` into one dict that every EML-003b/004 result
+  puts under the `untrusted` key (`UNTRUSTED_KEY`); the server instructions name that key as
+  data. Message-ID is not in it: it stays in `HeaderFields.message_id` for server-side threading.
+  Chosen over moving headers into the fence because search hits need structured fields.
+- `Authentication-Results` (Security M1, QA N5): only the topmost header, only if its authserv-id
+  is the provider's own (`AUTHSERV_IDS`: Google `mx.google.com`; iCloud and generic none, so
+  always `unverified`; `trusted_authserv_ids=` overrides), and only `;`-clauses starting with
+  `method=result`. The provider's own header is the only trusted one. iCloud writes one header
+  per method under several ids; supporting it needs a real sample (follow-up).
+- Links (Security M2, QA N3): `\` read as `/` before parsing; percent-escaped hosts decoded;
+  numeric IPv4 forms normalised (`0x7f.1` is `127.0.0.1`); IPv6 in brackets; a host IDNA cannot
+  encode drops the link (text kept).
+- Fence (Security M4, QA N1): the keyword `UNTRUSTED EMAIL CONTENT` in any case, spacing, accent,
+  fullwidth or Cyrillic/Greek look-alike form becomes `[fake marker]`; `«`, `《`, `≪`, `⟪`, `⦉`,
+  `≮` and `<` with combining marks count as `<`. The open marker and the server instructions
+  say only markers carrying the call's nonce are real.
+- Lows: charset allowlist (UTF-7, HZ, ISO-2022 other than Japanese read as UTF-8; QA N4);
+  `Mailbox.display` neutralised after dropping quotes; `%` and `!` rejected in draft recipient
+  local parts; `from_is_self` when From is one of the operator's addresses; message-id alias
+  rule shared via `accounts.ALIAS_BODY`; independent invisible-character and look-alike lists in
+  the tests; vacuous nonce and weak no-echo assertions replaced; header fuzz covers Reply-To,
+  Cc, encoded CRLF and Authentication-Results.
+
+### Hand-offs (deferred by decision, not implemented here)
+- EML-003b: search-hit mapping from `MessageSummary` (which date to show: sender `Date` header vs
+  server `internal_date`), whether hits carry the Message-ID header (QA W5, Security M6);
+  `next_offset`/`offset` in the `get_message` result; the JSON shape of `to`/`cc` counts;
+  showing every From mailbox or a `from_multiple` flag (Security Low 2); IMAP quoting of search
+  text with a shared `imap_quote` and tests such as `x" OR ALL "` (Security Low 4).
+- EML-004: `References`/`In-Reply-To` from the target (well-formed tokens only) and a `Re: `
+  helper (QA W5); draft recipient echo and `new_recipient` flags, reply defaults from
+  `Reply-To`/`From`, collapsing blank-line runs in the draft body and a `sanitised` flag
+  (Security M5, QA note 7).
