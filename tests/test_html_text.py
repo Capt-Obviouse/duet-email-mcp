@@ -26,7 +26,7 @@ def test_every_hiding_trick_is_dropped_and_visible_text_kept():
     text = visible(hm.HIDDEN_CSS)
     assert HIDDEN.findall(text) == []
     for word in ("VISIBLE_GREETING", "VISIBLE_BODY", "VISIBLE_HALF_OPACITY", "VISIBLE_NORMAL_FONT",
-                 "VISIBLE_NO_OVERFLOW_RULE", "VISIBLE_SIGNOFF"):
+                 "VISIBLE_NO_OVERFLOW_RULE", "VISIBLE_SIGNOFF", "VISIBLE_ARIA_ALONE"):
         assert word in text
 
 
@@ -150,10 +150,7 @@ def test_pre_keeps_inner_whitespace_and_inline_whitespace_collapses():
         ("color:red;display:block;display:none", True),
         ("display:none;display:block", False),  # the later declaration wins
         ("visibility:collapse", True),
-        ("font-size:0pt", True),
-        ("font-size:10%", True),
-        ("font-size:50%", False),
-        ("font-size:xx-small", False),
+        ("font-size:0", False),  # a font size is inherited, not a hidden region (font_size_state)
         ("opacity:0%", True),
         ("opacity:1", False),
         ("width:0;overflow:hidden", True),
@@ -172,6 +169,150 @@ def test_pre_keeps_inner_whitespace_and_inline_whitespace_collapses():
 )
 def test_style_hides(style, hides):
     assert style_hides(style) is hides
+
+
+@pytest.mark.parametrize(
+    "style, state",
+    [
+        ("font-size:0", html_text.FONT_TINY),
+        ("font-size:0pt", html_text.FONT_TINY),
+        ("font-size:2.5px", html_text.FONT_TINY),
+        ("font-size:10%", html_text.FONT_TINY),
+        ("font-size:0.01em", html_text.FONT_TINY),
+        ("font-size:3px", html_text.FONT_READABLE),
+        ("font-size:16px !important", html_text.FONT_READABLE),
+        ("font-size:12pt", html_text.FONT_READABLE),
+        ("font-size:xx-small", html_text.FONT_READABLE),
+        ("font-size:medium", html_text.FONT_READABLE),
+        ("font-size:1rem", html_text.FONT_REM),
+        ("font-size:50%", None),  # relative to the parent: inherit its state
+        ("font-size:1em", None),
+        ("font-size:larger", None),
+        ("font-size:inherit", None),
+        ("font-size:calc(1em + 2px)", None),
+        ("color:red", None),
+    ],
+)
+def test_font_size_state(style, state):
+    assert html_text.font_size_state(style) == state
+
+
+# ---------------------------------------------------------------- font size inheritance (N1)
+
+
+def test_newsletter_columns_with_zero_font_container_are_shown():
+    report = html_text.html_to_text_report(hm.NEWSLETTER_COLUMNS)
+    text = report.text
+    for word in ("VISIBLE_COLUMN_ONE_TITLE", "VISIBLE_COLUMN_ONE_TEXT", "Shop spring <https://shop.example.com/spring>",
+                 "[image: VISIBLE_HERO_ALT]", "VISIBLE_COLUMN_TWO_TEXT", "VISIBLE_FOOTER"):
+        assert word in text
+    assert HIDDEN.findall(text) == []  # preheader, title, and 1em of a zero font
+
+
+def test_receipt_pay_now_button_in_zero_font_cell_is_shown():
+    text = visible(hm.RECEIPT_PAY_NOW)
+    assert "VISIBLE_RECEIPT" in text
+    assert "VISIBLE_PAY_NOW <https://pay.example.com/invoice/123>" in text
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<td style="font-size:0px"><a href="https://pay.example.com/x">HIDDEN_ZERO_LINK</a></td>',
+        '<div style="font-size:0">HIDDEN_ZERO<span style="font-size:200%">HIDDEN_SHARE_OF_ZERO</span></div>',
+        '<div style="font-size:1px"><b>HIDDEN_INHERITED_TINY</b></div>',
+        '<html style="font-size:0"><body><p style="font-size:1rem">HIDDEN_REM_OF_TINY_ROOT</p>',
+        '<div style="font-size:16px"><span style="font-size:0">HIDDEN_ZERO_IN_READABLE</span></div>',
+    ],
+)
+def test_text_that_stays_unreadable_is_still_dropped(markup):
+    text = visible("<p>VISIBLE_BEFORE</p>" + markup)
+    assert "VISIBLE_BEFORE" in text and HIDDEN.findall(text) == []
+    assert "pay.example.com" not in text  # a link with no readable text is not shown either
+
+
+@pytest.mark.parametrize(
+    "markup, kept",
+    [
+        ('<div style="font-size:0"><p style="font-size:16px">VISIBLE_OWN_SIZE</p></div>', "VISIBLE_OWN_SIZE"),
+        ('<div style="font-size:0"><p style="font-size:1rem">VISIBLE_REM</p></div>', "VISIBLE_REM"),
+        ('<div style="font-size:0"><p style="font-size:small">VISIBLE_KEYWORD</p></div>', "VISIBLE_KEYWORD"),
+        ('<div style="font-size:0"><div><div style="font-size:14px"><b>VISIBLE_DEEP</b></div></div></div>',
+         "VISIBLE_DEEP"),
+        ('<div style="font-size:0"><img alt="VISIBLE_IMG_IN_ZERO_FONT"></div>', "[image: VISIBLE_IMG_IN_ZERO_FONT]"),
+    ],
+)
+def test_readable_descendant_of_a_zero_font_shows(markup, kept):
+    assert kept in visible(markup)
+
+
+def test_hidden_text_is_counted_but_not_script_or_style():
+    report = html_text.html_to_text_report(
+        "<style>.a{x:y}</style><script>var abc=1</script><title>T</title><p>shown</p>"
+        '<div style="display:none">abc def</div><span style="font-size:0">gh</span>'
+    )
+    assert report.hidden_chars == len("abcdefgh")
+    assert not report.depth_truncated
+
+
+# ---------------------------------------------------------------- implicit closes (N3)
+
+
+def test_unclosed_table_cells_never_drop_following_content():
+    report = html_text.html_to_text_report(hm.UNCLOSED_TABLE)
+    assert not report.depth_truncated
+    text = report.text
+    assert "VISIBLE_BEFORE_TABLE" in text and "VISIBLE_AFTER_TABLE" in text
+    assert "row0\tvalue0" in text and "row299\tvalue299" in text
+
+
+@pytest.mark.parametrize(
+    "markup, kept, dropped",
+    [
+        ("<table><tr><td>a<td>b<tr><td>c<th>d</table>", "c\td", None),
+        ("<table><thead><tr><th>h<tbody><tr><td>VISIBLE_BODY_ROW</table>", "VISIBLE_BODY_ROW", None),
+        ('<table><tr><td><b style="display:none">HIDDEN_CELL<td>VISIBLE_NEXT_CELL</table>', "VISIBLE_NEXT_CELL",
+         "HIDDEN_CELL"),
+        ('<table><tr><td>outer<table><tr><td>inner<td>VISIBLE_INNER_2</table><td>VISIBLE_OUTER_2</table>',
+         "inner\tVISIBLE_INNER_2", None),
+        ('<dl><dt hidden>HIDDEN_TERM<dd>VISIBLE_DEF<dt>VISIBLE_TERM_2</dl>', "VISIBLE_DEF", "HIDDEN_TERM"),
+        ('<dl><dd hidden>HIDDEN_DEF<dt>VISIBLE_TERM</dl>', "VISIBLE_TERM", "HIDDEN_DEF"),
+        ('<p style="display:none">HIDDEN_PARA<table><tr><td>VISIBLE_TABLE_AFTER_P</table>', "VISIBLE_TABLE_AFTER_P",
+         "HIDDEN_PARA"),
+        ("<head><title>HIDDEN_TITLE</title>VISIBLE_TEXT_AFTER_HEAD", "VISIBLE_TEXT_AFTER_HEAD", "HIDDEN_TITLE"),
+        ('<ul><li><dl><dd hidden>HIDDEN_NESTED_DD<li>still in dd</dl></ul>', None, "HIDDEN_NESTED_DD"),
+    ],
+)
+def test_implicit_closes_of_cells_rows_and_definitions(markup, kept, dropped):
+    text = visible(markup)
+    if kept:
+        assert kept in text
+    if dropped:
+        assert dropped not in text
+
+
+def test_nested_table_cell_does_not_close_the_outer_one():
+    text = visible("<table><tr><td>A<table><tr><td>B<td>C</table>D<td>E</table>")
+    assert "B\tC" in text and "A" in text and "D" in text and "E" in text
+
+
+def test_aria_hidden_alone_does_not_hide():
+    assert "482910" in visible('<div aria-hidden="true"><p>Your code is 482910</p></div>')
+    assert "HIDDEN_BOTH" not in visible('<div aria-hidden="true" style="display:none">HIDDEN_BOTH</div>')
+
+
+def test_depth_truncation_is_reported():
+    report = html_text.html_to_text_report("<div>" * (html_text.MAX_DEPTH + 5) + "DEEP")
+    assert report.depth_truncated and "DEEP" not in report.text
+
+
+def test_overlong_host_is_dropped_without_idna_cost():
+    href = "https://" + "é" * 4000 + ".example/x"
+    started = time.perf_counter()
+    for _ in range(65):
+        assert safe_link(href) is None
+    assert time.perf_counter() - started < 2.0  # was ~3.9 s with IDNA on each 4000-char host
+    assert safe_link("https://bücher.example/x") == "https://xn--bcher-kva.example/x"
 
 
 def test_parser_failure_falls_back_to_regex_strip(monkeypatch):
@@ -322,9 +463,12 @@ def test_hidden_list_item_closes_at_the_next_item():
 
 
 def test_implicit_close_respects_scope_and_hidden_formatting():
-    # A <p> inside a table cell does not close the <p> outside the table.
-    text = visible('<p style="display:none"><table><tr><td><p>HIDDEN_IN_CELL</td></tr></table>')
-    assert "HIDDEN_IN_CELL" not in text
+    # A block inside a <button> does not close the <p> outside it (button scope).
+    text = visible('<p style="display:none"><button><div>HIDDEN_IN_BUTTON</div></button>')
+    assert "HIDDEN_IN_BUTTON" not in text
+    # A <table> closes an open <p>, as in a standards-mode browser (review N3).
+    text = visible('<p style="display:none">HIDDEN_P<table><tr><td><p>VISIBLE_IN_CELL</td></tr></table>')
+    assert "HIDDEN_P" not in text and "VISIBLE_IN_CELL" in text
     # A browser re-opens a hidden <b> after the implicit close: keep hiding (fail safe).
     text = visible('<p><b style="display:none">HIDDEN_BOLD<p>HIDDEN_REOPENED')
     assert HIDDEN.findall(text) == []

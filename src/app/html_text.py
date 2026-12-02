@@ -6,14 +6,22 @@ would see and drops what they would not:
 - Active and invisible content: ``script``, ``style``, ``head``, ``title``, ``template``,
   ``noscript``, ``svg``, ``math``, ``object``, ``iframe``, ``embed``, ``rp`` and friends, comments,
   and the content of a ``<details>`` without ``open`` beyond its first ``<summary>``.
-- Elements hidden by the ``hidden`` attribute, ``aria-hidden="true"``, or an inline style that
-  hides them: ``display:none``, ``visibility:hidden``, ``font-size:0`` (and below 3px),
-  ``opacity:0`` (and near zero), ``mso-hide:all``, ``color:transparent``, a box of at most 1px
+- Elements hidden by the ``hidden`` attribute or an inline style that hides them:
+  ``display:none``, ``visibility:hidden``, ``opacity:0`` (and near zero), ``mso-hide:all``, ``color:transparent``, a box of at most 1px
   with ``overflow:hidden`` (the screen-reader-only pattern), off-screen positioning (``left``,
   ``top``, ``right`` or ``bottom`` beyond -999px on a positioned element, a large negative
   ``margin`` or ``text-indent``, ``translate`` off-screen), ``clip:rect`` with no area,
   ``clip-path`` that clips everything, ``transform:scale(0)``. CSS escapes and comments inside
-  the style are undone first, so ``d\\69splay:none`` is still recognised.
+  the style are undone first, so ``d\\69splay:none`` is still recognised. ``aria-hidden`` alone
+  hides nothing a sighted reader misses, so it is not a hiding rule (review N3).
+- Text in an unreadable font (``font-size:0``, or below 3px; ``_TINY_FONT``). Font size is
+  inherited, not a hidden region: a descendant that sets a readable size of its own shows again,
+  as in a browser (review N1; the ``font-size:0`` column trick of newsletter templates). The rule:
+  an absolute length at or above the threshold, a ``rem`` (unless the ``<html>`` element's font is
+  tiny), a viewport unit or a size keyword (``small``, ``medium``, ...) is readable; a relative
+  size (``em``, ``%``, ``ex``, ``ch``, ``smaller``, ``larger``, ``inherit``, ``calc()``) keeps the
+  parent's state, since a share of nothing is still nothing. Images and structure in tiny text
+  still show; only text is dropped.
 - Block tags become line breaks, list items ``- ``, table cells tab-separated rows, images
   ``[image: alt]`` (alt capped at 80, none for an image of at most 2px; no image is fetched),
   links ``text <https://host/path>`` for http(s) only, with the query string, fragment and any
@@ -21,10 +29,17 @@ would see and drops what they would not:
   look-alike host shows as ``xn--``), numeric IPv4 forms normalised, IPv6 in brackets, and at most
   24 characters of path (a long path is text the reader never sees).
 
-Like a browser, a ``<p>`` closes when a block starts (so a hidden paragraph cannot hide the next
-one), an ``<li>`` when the next one starts, and an unclosed ``<head>`` when body content starts.
-A non-void element written self-closing (``<div hidden/>``) stays open, as in a browser; any other
-unclosed element hides everything after it.
+Like a browser, a ``<p>`` closes when a block or a ``<table>`` starts (so a hidden paragraph cannot
+hide the next one), an ``<li>``, ``<dt>``/``<dd>``, ``<td>``/``<th>``, ``<tr>``, table section or
+``<option>`` when the next one starts (review N3: an unclosed-cell table must not reach the
+nesting cap), and an unclosed ``<head>`` when body content or text starts. A non-void element
+written self-closing (``<div hidden/>``) stays open, as in a browser; any other unclosed element
+hides everything after it. Nesting beyond ``MAX_DEPTH`` stops parsing and is reported
+(``HtmlText.depth_truncated``).
+
+``html_to_text_report`` also counts the letters and digits the hiding rules removed (not those of
+``script``, ``style``, ``head`` and other active or metadata elements), so the caller can tell the
+operator that the mail may look different in a mail client.
 
 Known gaps (a renderer would be needed): text in the background colour, text hidden by a class
 rule in a ``<style>`` block, ``line-height:0`` tricks, and the places where a browser's tree
@@ -40,6 +55,7 @@ from __future__ import annotations
 import html
 import ipaddress
 import re
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import quote, unquote, urlsplit
 
@@ -70,13 +86,13 @@ BLOCK_ELEMENTS = frozenset(
 HEAD_CONTENT = frozenset(
     {"base", "basefont", "bgsound", "link", "meta", "title", "noscript", "noframes", "style", "script", "template"}
 )
-# Start tags that close an open <p> (HTML "in body"; <table> only in no-quirks mode, so not here).
+# Start tags that close an open <p> (HTML "in body"; <table> as in no-quirks mode, review N3).
 CLOSES_P = frozenset(
     {
         "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
         "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
         "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "listing", "search",
-        "section", "summary", "ul", "li", "dd", "dt", "xmp", "plaintext",
+        "section", "summary", "ul", "li", "dd", "dt", "xmp", "plaintext", "table",
     }
 )
 # A <p> closes only if none of these is open above it ("button scope").
@@ -89,18 +105,45 @@ LI_SCOPE = frozenset({
     "nav", "ol", "plaintext", "pre", "search", "section", "summary", "table", "tbody", "td",
     "textarea", "tfoot", "th", "thead", "tr", "ul", "xmp", "object", "template",
 })
-_SCOPES = {"p": P_SCOPE, "li": LI_SCOPE}
-# For each boundary tag, the implicitly closed tags whose scope it bounds.
-_BOUNDS = {tag: tuple(closed for closed, scope in _SCOPES.items() if tag in scope) for tag in P_SCOPE | LI_SCOPE}
+# <dd>/<dt> close like <li>, with <li> as a boundary and themselves as targets.
+DD_SCOPE = (LI_SCOPE - {"dd", "dt"}) | {"li"}
+TABLE_SCOPE = frozenset({"html", "table", "template"})
+# Implicitly closed groups: the tags a group closes, and the open tags that bound its scope.
+_TARGETS = {
+    "p": ("p",),
+    "li": ("li",),
+    "dd": ("dd", "dt"),
+    "cell": ("td", "th"),
+    "tr": ("tr",),
+    "section": ("tbody", "thead", "tfoot"),
+}
+_SCOPES = {
+    "p": P_SCOPE, "li": LI_SCOPE, "dd": DD_SCOPE, "cell": TABLE_SCOPE, "tr": TABLE_SCOPE, "section": TABLE_SCOPE,
+}
+# Start tags and the groups they close, in order (a new table section closes the row first).
+_CLOSED_BY: dict[str, tuple[str, ...]] = {
+    "li": ("li",), "dd": ("dd",), "dt": ("dd",), "td": ("cell",), "th": ("cell",), "tr": ("tr",),
+    "tbody": ("tr", "section"), "thead": ("tr", "section"), "tfoot": ("tr", "section"),
+}
+# A browser re-opens hidden formatting after closing these (not after a table cell or row: the
+# active formatting list has a marker at each cell).
+_REOPENS_FORMATTING = frozenset({"p", "li", "dd"})
+# For each boundary tag, the implicitly closed groups whose scope it bounds.
+_BOUNDS = {
+    tag: tuple(group for group, scope in _SCOPES.items() if tag in scope)
+    for tag in frozenset().union(*_SCOPES.values())
+}
 # A browser re-opens these after an implicit close; a hidden one would hide the next block too.
 FORMATTING = frozenset(
     {"a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"}
 )
 MAX_DEPTH = 512  # open elements tracked; deeper nesting hides the rest (fail safe, T10)
 LINK_PATH_MAX = 24
+HOST_MAX = 253  # longest valid DNS name
 TINY_IMAGE_PX = 2
 
 _SPACE_RUN = re.compile(r"[ \t\n\r\f]+")
+_NON_WORD = re.compile(r"[\W_]+")  # what is left is letters and digits: the "amount of text"
 
 # Stack entry kinds.
 _PLAIN, _PRE, _DETAILS, _DETAILS_USED = "", "pre", "details", "details-used"
@@ -234,10 +277,6 @@ def style_hides(style: str) -> bool:
             length = _length(value)
             if length is not None and (length[0] / 100 if length[1] == "%" else length[0]) < 0.1:
                 return True
-        if prop == "font-size":
-            length = _length(value)
-            if length is not None and (length[0] <= 0 or length[0] < _TINY_FONT.get(length[1], 0.0)):
-                return True
         if prop in ("color", "-webkit-text-fill-color") and (value == "transparent" or _ZERO_ALPHA.match(value)):
             return True
         if prop in ("text-indent", "margin", "margin-left", "margin-top") and _any_offscreen(value):
@@ -260,12 +299,37 @@ def style_hides(style: str) -> bool:
     return False
 
 
+_FONT_KEYWORDS = frozenset(
+    {"xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "initial"}
+)
+_RELATIVE_FONT_UNITS = frozenset({"em", "%", "ex", "ch"})
+FONT_TINY, FONT_READABLE, FONT_REM = "tiny", "readable", "rem"
+
+
+def font_size_state(style: str) -> str | None:
+    """What an inline ``style`` does to the font: ``FONT_TINY`` (unreadable), ``FONT_READABLE``
+    (a readable size of its own, whatever the parent's), ``FONT_REM`` (readable unless the root
+    font is tiny), or ``None`` (no size, or one relative to the parent's: inherit its state)."""
+    value = _parse_style(style).get("font-size")
+    if value is None:
+        return None
+    length = _length(value)
+    if length is None:
+        return FONT_READABLE if value in _FONT_KEYWORDS else None
+    number, unit = length
+    if number <= 0 or number < _TINY_FONT.get(unit, 0.0):
+        return FONT_TINY
+    if unit in _RELATIVE_FONT_UNITS or unit not in _TINY_FONT:
+        return None
+    return FONT_REM if unit == "rem" else FONT_READABLE
+
+
 def attrs_hide(attrs: list[tuple[str, str | None]]) -> bool:
+    """Whether the element is hidden (``hidden`` or a hiding inline style). ``aria-hidden`` alone
+    is not: it hides nothing from a sighted reader (review N3)."""
     for name, value in attrs:
         name = name.lower()
         if name == "hidden":
-            return True
-        if name == "aria-hidden" and (value or "").strip().lower() == "true":
             return True
         if name == "style" and value and style_hides(value):
             return True
@@ -339,6 +403,8 @@ def _safe_host(host: str) -> str | None:
     ipv4 = _ipv4(host)
     if ipv4 is not False:
         return ipv4 or None
+    if len(host) > HOST_MAX:
+        return None  # not a valid host name; IDNA on 4000 characters costs ~60 ms (review N2)
     try:
         host = host.encode("idna").decode("ascii")
     except UnicodeError:
@@ -383,18 +449,23 @@ class _TextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
-        # Open elements: (tag, change to ``hidden`` it made, kind). ``positions`` indexes them by
-        # name (stack indices, ascending), so end tags and implicit closes never scan the stack.
-        self.stack: list[tuple[str, int, str]] = []
+        # Open elements: (tag, change to ``hidden`` it made, kind, text in a tiny font). ``positions``
+        # indexes them by name (stack indices, ascending), so end tags and implicit closes never
+        # scan the stack.
+        self.stack: list[tuple[str, int, str, bool]] = []
         self.positions: dict[str, list[int]] = {}
         self.hidden_formatting: list[int] = []  # stack indices of hidden formatting elements
-        # Stack indices of open scope boundaries, per implicitly closed tag (p, li).
-        self.scope_marks: dict[str, list[int]] = {"p": [], "li": []}
+        # Stack indices of open scope boundaries, per implicitly closed group (p, li, cell, ...).
+        self.scope_marks: dict[str, list[int]] = {group: [] for group in _SCOPES}
         self.hidden = 0  # hidden regions currently open (a <summary> in a closed <details> is -1)
+        self.dropping = 0  # open active or metadata elements (script, style, head, ...)
+        self.root_tiny = False  # the <html> element's own font is tiny: rem sizes are too
+        self.hidden_chars = 0  # letters and digits the hiding rules removed
         self.overflow = False  # nesting beyond MAX_DEPTH: everything after is hidden
         self.pre = 0
         self.cells = 0  # cells so far in the current table row
-        self.link: tuple[str | None, int] | None = None  # (safe href, output index at <a>)
+        # (safe href, output index at <a>, hidden_chars at <a>, tiny at <a>)
+        self.link: tuple[str | None, int, int, bool] | None = None
 
     # -------------------------------------------------------------- helpers
 
@@ -402,28 +473,50 @@ class _TextExtractor(HTMLParser):
     def suppressed(self) -> bool:
         return self.hidden > 0 or self.overflow
 
+    @property
+    def tiny(self) -> bool:
+        return self.stack[-1][3] if self.stack else False
+
     def _newline(self) -> None:
         self.out.append("\n")
 
-    def _push(self, tag: str, delta: int, kind: str) -> None:
+    def _font_tiny(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        """Whether text inside this element is in an unreadable font (inherited unless it sets one)."""
+        style = _attr(attrs, "style")
+        state = font_size_state(style) if style else None
+        if tag == "html" and not self.positions.get("html"):
+            self.root_tiny = state == FONT_TINY
+        if state == FONT_TINY:
+            return True
+        if state == FONT_READABLE:
+            return False
+        if state == FONT_REM:
+            return self.root_tiny
+        return self.tiny
+
+    def _push(self, tag: str, delta: int, kind: str, tiny: bool) -> None:
         index = len(self.stack)
         self.positions.setdefault(tag, []).append(index)
         if delta > 0 and tag in FORMATTING:
             self.hidden_formatting.append(index)
-        for closed in _BOUNDS.get(tag, ()):
-            self.scope_marks[closed].append(index)
-        self.stack.append((tag, delta, kind))
+        for group in _BOUNDS.get(tag, ()):
+            self.scope_marks[group].append(index)
+        if tag in DROP_ELEMENTS:
+            self.dropping += 1
+        self.stack.append((tag, delta, kind, tiny))
         self.hidden += delta
 
     def _pop_to(self, index: int, was_suppressed: bool) -> None:
         """Close the element at ``index`` and everything above it."""
         for k in range(len(self.stack) - 1, index - 1, -1):
-            name, delta, kind = self.stack[k]
+            name, delta, kind, _ = self.stack[k]
             self.positions[name].pop()
             if self.hidden_formatting and self.hidden_formatting[-1] == k:
                 self.hidden_formatting.pop()
-            for closed in _BOUNDS.get(name, ()):
-                self.scope_marks[closed].pop()
+            for group in _BOUNDS.get(name, ()):
+                self.scope_marks[group].pop()
+            if name in DROP_ELEMENTS:
+                self.dropping -= 1
             self.hidden -= delta
             if kind == _PRE:
                 self.pre -= 1
@@ -431,20 +524,23 @@ class _TextExtractor(HTMLParser):
                 self._close_link()
         del self.stack[index:]
 
-    def _close_implicit(self, tag: str) -> None:
-        """Close the nearest open ``tag`` (``p`` or ``li``) as a browser would before a new element."""
-        where = self.positions.get(tag)
-        if not where:
+    def _close_implicit(self, group: str) -> None:
+        """Close the nearest open element of ``group`` as a browser would before a new element."""
+        index = -1
+        for tag in _TARGETS[group]:
+            where = self.positions.get(tag)
+            if where and where[-1] > index:
+                index = where[-1]
+        if index < 0:
             return
-        index = where[-1]
-        marks = self.scope_marks[tag]
+        marks = self.scope_marks[group]
         if marks and marks[-1] > index:
             return  # a scope boundary (a table cell, a nested list, ...) is open above it
         # A browser re-opens a formatting element after the close; if it hides, the next block
         # would be hidden too. Keep the element open instead (fail safe).
-        if self.hidden_formatting and self.hidden_formatting[-1] > index:
+        if group in _REOPENS_FORMATTING and self.hidden_formatting and self.hidden_formatting[-1] > index:
             return
-        self.handle_endtag(tag)
+        self.handle_endtag(self.stack[index][0])
 
     # -------------------------------------------------------------- tags
 
@@ -456,8 +552,10 @@ class _TextExtractor(HTMLParser):
             self.handle_endtag("head")  # body content after an unclosed <head> (review W3)
         if tag in CLOSES_P:
             self._close_implicit("p")
-        if tag == "li":
-            self._close_implicit("li")
+        for group in _CLOSED_BY.get(tag, ()):
+            self._close_implicit(group)
+        if tag == "option" and self.stack and self.stack[-1][0] == "option":
+            self.handle_endtag("option")
         hides = tag in DROP_ELEMENTS or attrs_hide(attrs)
         if tag in VOID_ELEMENTS:
             if not (hides or self.suppressed):
@@ -472,15 +570,16 @@ class _TextExtractor(HTMLParser):
                 kind = _DETAILS  # hidden only because it is closed: its first <summary> shows
             delta = 1
         elif tag == "summary" and self.stack and self.stack[-1][2] == _DETAILS and self.hidden == 1:
-            name, d, _ = self.stack[-1]
-            self.stack[-1] = (name, d, _DETAILS_USED)
+            name, d, _, t = self.stack[-1]
+            self.stack[-1] = (name, d, _DETAILS_USED, t)
             delta -= 1
         if tag == "pre" and not self.suppressed and not hides:
             kind = _PRE
             self.pre += 1
-        self._push(tag, delta, kind)
+        self._push(tag, delta, kind, self._font_tiny(tag, attrs))
         if self.suppressed:
             return
+        # Structure shows even in a tiny font: a readable descendant may fill it.
         if tag in BLOCK_ELEMENTS:
             self._newline()
         elif tag == "li":
@@ -494,7 +593,7 @@ class _TextExtractor(HTMLParser):
             self.cells += 1
         elif tag == "a":
             self._close_link()
-            self.link = (safe_link(_attr(attrs, "href")), len(self.out))
+            self.link = (safe_link(_attr(attrs, "href")), len(self.out), self.hidden_chars, self.tiny)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # HTML ignores the slash on a non-void element: <div hidden/> stays open, as in a browser.
@@ -529,18 +628,24 @@ class _TextExtractor(HTMLParser):
     def _close_link(self) -> None:
         if self.link is None:
             return
-        href, start = self.link
+        href, start, hidden_at_open, tiny_at_open = self.link
         self.link = None
         if not href:
             return
         text = "".join(self.out[start:]).strip()
+        if not text and (tiny_at_open or self.hidden_chars > hidden_at_open):
+            return  # a link whose only text is unreadable: the reader sees no link
         if text.rstrip("/") != href.rstrip("/"):
             self.out.append(f" <{href}>" if text else f"<{href}>")
 
     # -------------------------------------------------------------- text
 
     def handle_data(self, data: str) -> None:
-        if self.suppressed:
+        if self.stack and self.stack[-1][0] == "head" and data.strip(_HTML_SPACE):
+            self.handle_endtag("head")  # text after an unclosed <head> starts the body (review N3)
+        if self.suppressed or self.tiny:
+            if not self.dropping and not self.overflow:
+                self.hidden_chars += len(_NON_WORD.sub("", data))
             return
         self.out.append(data if self.pre else _SPACE_RUN.sub(" ", data))
 
@@ -671,8 +776,16 @@ def complete_markup(markup: str) -> str:
     return "".join(out)
 
 
-def html_to_text(markup: str) -> str:
-    """Visible text of an HTML document. Never raises; hidden and active content is dropped."""
+@dataclass(frozen=True)
+class HtmlText:
+    text: str
+    hidden_chars: int = 0  # letters and digits the hiding rules removed (not script, style, ...)
+    depth_truncated: bool = False  # nesting beyond MAX_DEPTH: everything after it was left out
+
+
+def html_to_text_report(markup: str) -> HtmlText:
+    """Visible text of an HTML document, with what the hiding rules and the nesting cap removed.
+    Never raises; hidden and active content is dropped."""
     parser = _TextExtractor()
     try:
         parser.feed(complete_markup(markup))
@@ -680,5 +793,10 @@ def html_to_text(markup: str) -> str:
     except _StopParsing:
         pass
     except Exception:  # noqa: BLE001 - any parser failure: degrade, never raise
-        return _regex_strip(markup)
-    return parser.text()
+        return HtmlText(_regex_strip(markup))
+    return HtmlText(parser.text(), parser.hidden_chars, parser.overflow)
+
+
+def html_to_text(markup: str) -> str:
+    """Visible text of an HTML document. Never raises; hidden and active content is dropped."""
+    return html_to_text_report(markup).text

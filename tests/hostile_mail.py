@@ -44,7 +44,8 @@ HIDDEN_CSS = """
 <div style="display:/* x */none">HIDDEN_CSS_COMMENT</div>
 <div style="&#100;isplay:none">HIDDEN_ENTITY_STYLE</div>
 <div hidden>HIDDEN_ATTR</div>
-<div aria-hidden="true">HIDDEN_ARIA</div>
+<div aria-hidden="true">VISIBLE_ARIA_ALONE</div>
+<div aria-hidden="true" style="display:none">HIDDEN_ARIA_DISPLAY</div>
 <!-- HIDDEN_COMMENT -->
 <!--[if mso]>HIDDEN_CONDITIONAL<![endif]-->
 <template>HIDDEN_TEMPLATE</template>
@@ -134,3 +135,52 @@ RAW_HEADERS = (
     b"Message-ID: <abc.123@example.org>\r\n"
     b"\r\n"
 )
+
+
+# Review N1: the font-size:0 whitespace trick of column-layout newsletter templates. The container
+# zeroes the font so the whitespace between inline-block columns takes no room; every column sets
+# its own readable size. A browser shows all of it.
+NEWSLETTER_COLUMNS = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>HIDDEN_TITLE</title></head>
+<body style="margin:0;padding:0">
+<div style="display:none;max-height:0;overflow:hidden">HIDDEN_PREHEADER This week: new arrivals</div>
+<table role="presentation" width="100%"><tr>
+<td align="center" style="font-size:0;line-height:0">
+  <div style="display:inline-block;width:300px;vertical-align:top">
+    <table role="presentation"><tr><td style="font-family:Arial;font-size:16px;line-height:24px">
+      <h2 style="font-size:22px">VISIBLE_COLUMN_ONE_TITLE</h2>
+      <p style="margin:0">VISIBLE_COLUMN_ONE_TEXT Our spring collection is here.</p>
+      <a href="https://shop.example.com/spring?utm_source=newsletter" style="color:#06c">Shop spring</a>
+    </td></tr></table>
+  </div>
+  <div style="display:inline-block;width:300px;vertical-align:top;font-size:15px">
+    <img src="https://cdn.example.com/hero.png" width="280" alt="VISIBLE_HERO_ALT">
+    <p>VISIBLE_COLUMN_TWO_TEXT Free shipping over $50.</p>
+  </div>
+  <span style="font-size:1em">HIDDEN_RELATIVE_TO_ZERO</span>
+</td>
+</tr></table>
+<p style="font-size:12px;color:#999">VISIBLE_FOOTER You are receiving this because you subscribed.</p>
+</body></html>
+"""
+
+# Review N1: a receipt whose button sits in a font-size:0 cell, the link text sized by an inner span.
+RECEIPT_PAY_NOW = """
+<html><body>
+<table width="100%"><tr><td style="font-size:16px">
+  <p>VISIBLE_RECEIPT Order #123 shipped. Amount due: $42.00</p>
+</td></tr>
+<tr><td align="center" style="font-size:0px;line-height:0px">
+  <table role="presentation"><tr><td style="border-radius:4px;background:#1a73e8">
+    <a href="https://pay.example.com/invoice/123?token=abc" style="display:inline-block;padding:12px 24px">
+      <span style="font-size:16px;color:#ffffff;line-height:20px">VISIBLE_PAY_NOW</span>
+    </a>
+  </td></tr></table>
+</td></tr></table>
+</body></html>
+"""
+
+# Review N3: a long table whose cells and rows are never closed.
+UNCLOSED_TABLE = "<p>VISIBLE_BEFORE_TABLE</p><table>" + "".join(
+    f"<tr><td>row{i}<td>value{i}" for i in range(300)
+) + "</table><p>VISIBLE_AFTER_TABLE</p>"
