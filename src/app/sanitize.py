@@ -569,27 +569,56 @@ def decode_bytes(data: bytes, charset: str | None) -> str:
     return data.decode("utf-8", "replace")
 
 
+# Hidden text worth telling the operator about (review N1): at least this many letters and
+# digits, or at least as many as the mail shows. A preheader alone (~100) does not count.
+HIDDEN_NOTE_MIN_CHARS = 200
+# For EML-003b to put next to the fenced body (outside it) when ``hidden_text_removed`` is set.
+HIDDEN_TEXT_NOTE = (
+    "Part of this email's text is styled to be invisible (hidden, zero-size or off-screen) and was "
+    "left out; the email may look different in a mail client."
+)
+_LETTERS_DIGITS = re.compile(r"[\W_]+")
+
+
 @dataclass(frozen=True)
 class BodyText:
     body: str  # fenced
     chars_total: int  # length of the whole cleaned text (for paging with ``offset``)
-    truncated: bool  # anything was left out: by the fetch cap, the input cap or the page
+    truncated: bool  # anything was left out: by the fetch cap, the input cap, the nesting cap or the page
     source: str  # CONTENT_PLAIN or CONTENT_HTML
+    hidden_text_removed: bool = False  # a significant amount of invisible text was dropped (N1)
 
 
-def body_to_text(data: bytes | str, content_type: str = CONTENT_PLAIN, charset: str | None = None) -> tuple[str, bool]:
-    """The whole cleaned text of a body part and whether the input cap cut it."""
-    from .html_text import html_to_text  # local: html_text imports this module
+@dataclass(frozen=True)
+class _CleanBody:
+    text: str
+    cut: bool
+    hidden_text_removed: bool
+
+
+def _clean_body(data: bytes | str, content_type: str, charset: str | None) -> _CleanBody:
+    from .html_text import html_to_text_report  # local: html_text imports this module
 
     text = decode_bytes(data[: INPUT_MAX_CHARS * 4], charset) if isinstance(data, bytes) else data
     is_html = (content_type or "").strip().lower() == CONTENT_HTML
     limit = HTML_INPUT_MAX_CHARS if is_html else INPUT_MAX_CHARS
     cut = len(text) > limit
     text = text[:limit]
-    if is_html:
-        # Strip first too, so a tag name split by a zero-width character is still recognised.
-        text = html_to_text(strip_invisible(text))
-    return clean_text(text), cut
+    if not is_html:
+        return _CleanBody(clean_text(text), cut, False)
+    # Strip first too, so a tag name split by a zero-width character is still recognised.
+    report = html_to_text_report(strip_invisible(text))
+    text = clean_text(report.text)
+    hidden = report.hidden_chars
+    shown = len(_LETTERS_DIGITS.sub("", text))
+    significant = hidden >= HIDDEN_NOTE_MIN_CHARS or (hidden > 0 and hidden >= shown)
+    return _CleanBody(text, cut or report.depth_truncated, significant)
+
+
+def body_to_text(data: bytes | str, content_type: str = CONTENT_PLAIN, charset: str | None = None) -> tuple[str, bool]:
+    """The whole cleaned text of a body part and whether a cap (input or HTML nesting) cut it."""
+    body = _clean_body(data, content_type, charset)
+    return body.text, body.cut
 
 
 def render_body(
@@ -605,7 +634,8 @@ def render_body(
     """One page of a body, cleaned and fenced. ``max_chars`` and ``offset`` are clamped, not trusted."""
     max_chars = min(max(int(max_chars), 1), BODY_MAX_CHARS_MAX)
     offset = max(int(offset), 0)
-    text, cut = body_to_text(data, content_type, charset)
+    clean = _clean_body(data, content_type, charset)
+    text, cut = clean.text, clean.cut
     total = len(text)
     page = text[offset : offset + max_chars]
     source = CONTENT_HTML if (content_type or "").strip().lower() == CONTENT_HTML else CONTENT_PLAIN
@@ -614,6 +644,7 @@ def render_body(
         chars_total=total,
         truncated=fetch_truncated or cut or offset + max_chars < total,
         source=source,
+        hidden_text_removed=clean.hidden_text_removed,
     )
 
 
