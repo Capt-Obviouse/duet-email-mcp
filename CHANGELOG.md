@@ -82,6 +82,19 @@ All notable changes to this project are documented here. The format follows
     own address.
   - Body charsets come from an allowlist (UTF-7, HZ and other escape codecs are read as UTF-8);
     draft recipients with `%` or `!` in the local part are rejected.
+- EML-003a round-2 review fixes:
+  - A `font-size:0` container no longer blanks descendants that set a readable size of their
+    own (the column trick of newsletter and receipt templates); text in an unreadable inherited
+    font is still dropped. `render_body` sets `hidden_text_removed` when a significant amount of
+    invisible text was dropped, with `HIDDEN_TEXT_NOTE` for the tool to show outside the fence.
+  - Table cells, rows and sections, `<dt>`/`<dd>` and `<option>` close implicitly, so an
+    unclosed-cell table no longer hits the nesting cap and drops the rest of the mail; a
+    `<table>` closes an open `<p>`; text after an unclosed `<head>` is shown; `aria-hidden` alone
+    no longer hides text; a nesting-cap cut is reported as `truncated`.
+  - The auth summary leads with `sender_verified` (DMARC pass only) and `dmarc`; the server
+    instructions say SPF or DKIM pass alone does not verify the visible sender.
+  - Link hosts over 253 characters are dropped before IDNA encoding (worst case at the fetch cap
+    3.7 s to about 0.6 s).
 
 ### Changed
 - Recorded the EML-001 operator decisions (2026-11-19): optional reuse of an existing Cognito pool via `ExistingUserPoolId`, draft-only (no send tool planned), one JSON secret for credentials.

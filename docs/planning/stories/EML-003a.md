@@ -30,8 +30,8 @@ instructions or forge the boundary of the data it sits in.
       Tags block U+E0000 to U+E007F, variation selectors, private-use, surrogates and
       unassigned code points, plus invisible fillers; NFC; collapses blank lines.
 - [x] `html_text.py`: drops `script`, `style`, `head`, `title`, `template`, `noscript`, `svg`,
-      `object`, `iframe`, `embed`, comments, and elements with `hidden`, `aria-hidden="true"` or
-      an inline style hiding them (`display:none`, `visibility:hidden`, `font-size:0`,
+      `object`, `iframe`, `embed`, comments, and elements with `hidden` or
+      an inline style hiding them (`aria-hidden` alone no longer hides: round-2 N3) (`display:none`, `visibility:hidden`, `font-size:0`,
       `opacity:0`, and the other common hiding styles); block tags, list items, tables, images
       and links per section 9 step 3; falls back to a regex strip if the parser fails.
 - [x] Fence: fresh nonce per call; any `<<<UNTRUSTED_EMAIL` / `<<<END_UNTRUSTED` in the content
@@ -137,7 +137,43 @@ instructions or forge the boundary of the data it sits in.
   the tests; vacuous nonce and weak no-echo assertions replaced; header fuzz covers Reply-To,
   Cc, encoded CRLF and Authentication-Results.
 
+### Round-2 security fixes (2026-12-02)
+- N1 (font size): `font-size` is inherited state, not a hidden region. Rule
+  (`html_text.font_size_state`): a size below 3px (or its unit's equivalent, `_TINY_FONT`) makes
+  text unreadable; an absolute length at or above it, a viewport unit or a keyword (`small`,
+  `medium`, ...) makes it readable again; `rem` is readable unless the `<html>` element's own font
+  is tiny; a parent-relative size (`em`, `%`, `ex`, `ch`, `smaller`, `larger`, `inherit`,
+  `calc()`) keeps the parent's state (a share of zero is zero). Images and structure show in a
+  tiny font; a link whose only text is unreadable is not shown. Fixtures: column newsletter with
+  the `font-size:0` whitespace trick, receipt with a "Pay now" button in a `font-size:0` cell.
+- N1 (signal): `html_to_text_report` counts the letters and digits the hiding rules removed (not
+  `script`, `style`, `head`, ...). `BodyText.hidden_text_removed` is set when that is at least 200
+  (`HIDDEN_NOTE_MIN_CHARS`) or at least the visible letters and digits (a blank result). A
+  preheader alone does not set it. EML-003b shows `HIDDEN_TEXT_NOTE` outside the fence when set;
+  the server instructions tell the model to pass it on.
+- N3: implicit closes for `td`/`th`, `tr`, `tbody`/`thead`/`tfoot` (table scope), `dt`/`dd` (like
+  `li`, with `li` as a boundary) and `option`; a `<table>` closes an open `<p>` (standards mode;
+  this reverses the round-1 quirks-mode choice); non-blank text after an unclosed `<head>` closes
+  it; `aria-hidden` dropped as a hiding rule (it hides nothing from a sighted reader; combined
+  with a visual rule, the visual rule hides). A nesting-cap cut sets `truncated`. Fixture: a
+  300-row table with unclosed cells.
+- N4: `auth_summary` returns `sender_verified` (true only for `dmarc=pass` in the trusted header)
+  first, then `dmarc`, `spf`, `dkim`. SPF and DKIM pass for whatever domain the sender chose, so
+  they stay as detail. The server instructions say so.
+- N2 (perf notes): worst cases at the 256 KiB fetch cap measured by Security: HTML with 65
+  links each with a 4000-character non-ASCII host 3.7 s (IDNA, ~60 ms a link), now about 0.6 s
+  because hosts over 253 characters (invalid anyway) are dropped before IDNA; implicit `p`/`li`
+  storms 1.0 to 2.0 s; 131k distinct CJK characters 1.8 to 2.4 s (keyword fold, `_fold_char`
+  NFKD per distinct character). At the sanitiser's own 1 MiB plain-text cap the fold costs 13 to
+  15 s on hostile distinct-character text. See the EML-003b hand-off below.
+
 ### Hand-offs (deferred by decision, not implemented here)
+- EML-003b (review N2): keep the 256 KiB per-part fetch cap. Do **not** use the 1 MiB fallback
+  fetch named in architecture T10 unless the keyword fold is first time-bounded (or skips
+  characters that cannot fold to a Latin letter, such as CJK ideographs and Hangul) or its cache
+  enlarged: at 1 MiB a hostile body costs about 15 s of the 30 s budget.
+- EML-003b: put `HIDDEN_TEXT_NOTE` next to the fenced body when `hidden_text_removed` is set, and
+  show `auth` as returned (`sender_verified` first).
 - EML-003b: search-hit mapping from `MessageSummary` (which date to show: sender `Date` header vs
   server `internal_date`), whether hits carry the Message-ID header (QA W5, Security M6);
   `next_offset`/`offset` in the `get_message` result; the JSON shape of `to`/`cc` counts;
