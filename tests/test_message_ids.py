@@ -6,6 +6,7 @@ import random
 
 import pytest
 
+from app.accounts import is_alias
 from app.errors import INVALID_ARGUMENT, InvalidArgument
 from app.message_ids import UINT32_MAX, MessageId, format_message_id, parse_message_id
 
@@ -118,3 +119,14 @@ def test_fuzz_round_trip_and_rejection():
             assert mutated not in str(exc)
         else:
             assert str(parsed) == mutated
+
+
+@pytest.mark.parametrize("alias", ["a", "a-b", "9x", "a" * 32, "a" * 33, "-a", "A", "a_b", "a.b", ""])
+def test_id_alias_rule_is_the_accounts_rule(alias):
+    """One alias pattern (accounts.ALIAS_BODY) for config and ids: they cannot drift apart."""
+    try:
+        parse_message_id(f"{alias}.inbox.1.1")
+        parsed = True
+    except InvalidArgument:
+        parsed = False
+    assert parsed is is_alias(alias)

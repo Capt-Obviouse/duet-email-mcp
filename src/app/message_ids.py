@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .accounts import LOGICAL_FOLDERS, is_alias
+from .accounts import ALIAS_BODY, LOGICAL_FOLDERS, is_alias
 from .errors import InvalidArgument
 
 UINT32_MAX = 2**32 - 1
@@ -24,7 +24,7 @@ MESSAGE_ID_MAX = 63
 
 _NUMBER = r"[1-9][0-9]{0,9}"  # ASCII digits only ([0-9], never \d, which matches other scripts)
 _FOLDERS = "|".join(re.escape(f) for f in LOGICAL_FOLDERS)
-_MESSAGE_ID = re.compile(rf"([a-z0-9][a-z0-9-]{{0,31}})\.({_FOLDERS})\.({_NUMBER})\.({_NUMBER})")
+_MESSAGE_ID = re.compile(rf"({ALIAS_BODY})\.({_FOLDERS})\.({_NUMBER})\.({_NUMBER})")
 
 
 @dataclass(frozen=True)

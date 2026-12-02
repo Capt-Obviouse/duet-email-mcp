@@ -9,9 +9,11 @@ value (section 7.5). Rules:
   characters are stripped, the text is NFC-normalised and length-capped.
 - Accounts are aliases, folders the closed set of logical names, numbers bounded integers (a
   bool is not an integer), dates strict ``YYYY-MM-DD``.
-- Draft recipients are plain addresses only (bare or ``Name <addr>``): display names are dropped, at most 10 across ``to``
-  and ``cc``; the draft body keeps newlines and tabs but loses every invisible character, so a
-  draft cannot carry hidden text (the Tags-block channel) to its recipient.
+- Draft recipients are plain addresses only (bare or ``Name <addr>``): display names are dropped,
+  at most 10 across ``to`` and ``cc``, and no ``%`` or ``!`` in the local part (legacy relay
+  routing: the address shown would not be the one mail goes to); the draft body keeps newlines
+  and tabs but loses every invisible character, so a draft cannot carry hidden text (the
+  Tags-block channel) to its recipient.
 """
 
 from __future__ import annotations
@@ -166,6 +168,7 @@ def offset(value: object, argument: str = "offset") -> int:
 
 
 _NAMED_ADDRESS = re.compile(r"([^<>]*)<([^<>]*)>")
+_RELAY_LOCAL = re.compile(r"[%!]")  # "a%b@relay" and bang paths route somewhere else
 
 
 def _recipient(value: object, argument: str) -> str:
@@ -176,7 +179,7 @@ def _recipient(value: object, argument: str) -> str:
     text = strip_invisible(value).strip()
     named = _NAMED_ADDRESS.fullmatch(text)
     address = named.group(2).strip() if named else text
-    if not is_address(address):
+    if not is_address(address) or _RELAY_LOCAL.search(address.partition("@")[0]):
         raise InvalidArgument(argument=argument)
     return address
 

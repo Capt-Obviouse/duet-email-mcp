@@ -120,6 +120,8 @@ def test_recipients_drop_display_names_and_dedupe():
         "a@example.com\x00",
         "a@exa mple.com",
         "a@" + "x" * 300 + ".com",
+        "a%b@example.com",  # percent-hack relaying: the shown address is not where mail goes
+        "relay!a@example.com",
         "",
         5,
         CANARY,
@@ -175,7 +177,9 @@ def test_fuzz_single_line_validators():
             try:
                 out = func(value, *args)
             except InvalidArgument as exc:
-                assert value not in str(exc) or value == ""
+                # The message is the fixed text for the argument name, so no value can be in it.
+                assert str(exc) == str(InvalidArgument(argument=exc.argument))
+                assert exc.argument == (args[0] if args else "subject")
                 continue
             if out is None:
                 continue
