@@ -938,3 +938,13 @@ def test_bounded_client_never_formats_a_protocol_trace():
     from app.imap_backend import _discard
 
     assert _discard("> b'A1 LOGIN u p'") is None
+
+
+def test_fallback_on_a_message_the_parser_cannot_nest_shows_the_raw_text(backend, factory):
+    depth = 1500
+    raw = b"Subject: deep\r\nContent-Type: multipart/mixed; boundary=b0\r\n\r\n"
+    raw += b"".join(b"--b%d\r\nContent-Type: multipart/mixed; boundary=b%d\r\n\r\n" % (i, i + 1) for i in range(depth))
+    raw += b"--b%d\r\nContent-Type: text/plain\r\n\r\nDEEP_BODY\r\n" % depth
+    factory.box.messages["INBOX"][40] = Message(HEADERS, StructureUnreadable(), raw=raw)
+    detail = fetch(backend, uid=40)  # stdlib email raises RecursionError on this nesting
+    assert b"DEEP_BODY" in detail.body and detail.body_content_type == "text/plain"

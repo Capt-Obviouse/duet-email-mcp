@@ -95,8 +95,8 @@ class Recorder:
     def __init__(self):
         self.sent: list[bytes] = []
 
-    def __call__(self, host, port, implicit_tls, context, timeout):
-        client = _imapclient_factory(host, port, implicit_tls, context, timeout)
+    def __call__(self, host, port, implicit_tls, context, remaining, track):
+        client = _imapclient_factory(host, port, implicit_tls, context, remaining, track)
         imap = client._imap
         original = imap.send
 
@@ -261,3 +261,49 @@ def test_tiny_budget_is_timeout_not_a_hang(seeded, backend):
         backend.search(account(seeded), Secret(seeded.password), "inbox", SearchCriteria(), 5, allowed=ALIASES,
                        timeout=0)
 
+
+
+# ---------------------------------------------------------------- hostile MIME structures (review M1)
+
+
+def deep_message(depth: int) -> bytes:
+    """``depth`` nested multiparts around one text part: any sender can mail this."""
+    head = b"From: Deep <deep@example.org>\r\nSubject: Deep\r\nDate: Mon, 23 Nov 2026 09:00:00 +0000\r\n"
+    head += b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b0\r\n\r\n"
+    opening = b"".join(b"--b%d\r\nContent-Type: multipart/mixed; boundary=b%d\r\n\r\n" % (i, i + 1) for i in range(depth))
+    inner = b"--b%d\r\nContent-Type: text/plain\r\n\r\nDEEP_BODY\r\n--b%d--\r\n" % (depth, depth)
+    closing = b"".join(b"--b%d--\r\n" % i for i in reversed(range(depth)))
+    return head + opening + inner + closing
+
+
+def wide_message(parts: int) -> bytes:
+    head = b"From: Wide <wide@example.org>\r\nSubject: Wide\r\nDate: Tue, 24 Nov 2026 09:00:00 +0000\r\n"
+    head += b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=w\r\n\r\n"
+    body = b"--w\r\nContent-Type: text/plain\r\n\r\nWIDE_BODY\r\n" + b"--w\r\n\r\nx\r\n" * parts + b"--w--\r\n"
+    return head + body
+
+
+@pytest.fixture(scope="module")
+def hostile_archive(seeded):
+    """The hostile messages go to Archive (the account's all_mail), so INBOX tests are unchanged."""
+    client = imapclient.IMAPClient("localhost", port=seeded.imaps_port, ssl=True, ssl_context=seeded.context(),
+                                   timeout=30)
+    client.login("it-user", seeded.password)
+    client.append("Archive", plain("Normal", "NORMAL_BODY"), msg_time=when(22))
+    client.append("Archive", deep_message(1500), msg_time=when(23))
+    client.append("Archive", wide_message(20_000), msg_time=when(24))
+    client.logout()
+    return seeded
+
+
+def test_hostile_structures_never_break_search_or_reading(hostile_archive, backend):
+    svc = service(hostile_archive, backend)
+    out = svc.search_messages(API_KEY_TOKEN, account="imaps", folder="all_mail", limit=25)
+    hits = {h["untrusted"].get("subject"): h for h in out["results"]}
+    assert set(hits) == {"Normal", "Deep", "Wide"}  # the mailbox stays searchable
+    assert "attachments_unknown" not in hits["Normal"]
+    for subject, marker in (("Normal", "NORMAL_BODY"), ("Deep", "DEEP_BODY"), ("Wide", "WIDE_BODY")):
+        message = svc.get_message(API_KEY_TOKEN, id=hits[subject]["id"])
+        assert marker in message["body"], subject
+    # The same connection keeps working afterwards.
+    assert svc.search_messages(API_KEY_TOKEN, account="imaps", subject="Plain hello")["results"]

@@ -1106,8 +1106,11 @@ def _parse_fallback(raw: bytes) -> tuple[bytes, str, str | None, tuple[Attachmen
                 break
             if not part.is_multipart():
                 leaves.append(part)
-    except Exception:  # noqa: BLE001
-        return b"", "text/plain", None, ()
+    except Exception:  # noqa: BLE001 - e.g. RecursionError on deep nesting: show the raw text
+        _, sep, rest = raw.partition(b"\r\n\r\n")
+        if not sep:
+            _, sep, rest = raw.partition(b"\n\n")
+        return (rest if sep else b""), "text/plain", None, ()
     chosen = None
     for subtype in ("plain", "html"):
         for part in leaves:
