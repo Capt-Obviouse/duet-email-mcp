@@ -35,9 +35,11 @@ from fake_imap import (
     Mailbox,
     Message,
     StructureLost,
+    StructureRefused,
     StructureUnreadable,
     basic_leaf,
     multipart,
+    refuse_like_the_real_client,
     text_leaf,
 )
 
@@ -694,6 +696,33 @@ def test_search_never_parses_bodystructure_with_the_headers(backend, factory):
     assert "BODYSTRUCTURE" not in header_fetch[2]
     structure_fetch = next(c for c in factory.made[0].calls if c[0] == "fetch_bounded")
     assert structure_fetch[2] == ("BODYSTRUCTURE",)
+
+
+REFUSALS = [StructureRefused("NO", b"[SERVERBUG] Internal error"), StructureRefused("BAD", b"Parse error")]
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_fetch_bounded_maps_a_tagged_no_or_bad_to_unreadable(refusal):
+    from app.imap_backend import ResponseUnreadable
+
+    with pytest.raises(ResponseUnreadable):
+        refuse_like_the_real_client(refusal)
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_a_refused_structure_keeps_every_search_hit(backend, factory, refusal):
+    factory.box.messages["INBOX"][4] = Message(HEADERS, refusal, internal_date=datetime(2026, 11, 4, tzinfo=UTC))
+    hits = search(backend)
+    assert {h.uid: h.attachments for h in hits} == {4: None, 3: 0, 2: 1, 1: 0}
+    assert len(factory.made) == 1
+
+
+@pytest.mark.parametrize("refusal", REFUSALS)
+def test_a_refused_structure_gives_get_message_its_fallback(backend, factory, refusal):
+    raw = b"From: a@example.org\r\nContent-Type: text/plain\r\n\r\nfallback text"
+    factory.box.messages["INBOX"][22] = Message(HEADERS, refusal, raw=raw, size=len(raw))
+    detail = fetch(backend, uid=22)
+    assert detail.body == b"fallback text" and len(factory.made) == 1
 
 
 @pytest.mark.parametrize("hostile", [StructureUnreadable(), StructureLost()])

@@ -173,6 +173,9 @@ accounts at once while every byte of email stays fenced, capped untrusted data.
   one call's budget.
 - **L5:** no per-client rate limit; reserved concurrency (5) caps cost now, and Cognito client
   credentials (EML-005) make clients attributable before any wider use.
+- **N2:** `abort` cannot wake a worker mid-STARTTLS handshake (`imaplib.starttls` assigns the
+  wrapped socket only afterwards). Only generic STARTTLS accounts with a hostile provider are
+  affected; the request still returns at its deadline, the cost is one lingering worker thread.
 
 ### EML-003c live-gate checklist (Security L1 and the review notes)
 - Gmail: `in:trash` and `in:anywhere` in `query` return nothing beyond the examined folder.
@@ -180,6 +183,8 @@ accounts at once while every byte of email stays fenced, capped untrusted data.
 - A non-ASCII app password logs in (or is documented as unsupported).
 - A deeply nested and a very wide message on each provider: search still works, `get_message`
   falls back, `attachments_unknown` appears.
+- Send yourself a message with broken MIME and confirm `search_messages` and `get_message` still
+  work on Gmail and iCloud (a provider may answer the `BODYSTRUCTURE` fetch with `NO`/`BAD`).
 - Transient login refusals from a real provider are not counted by the breaker.
 - Latency and cloud-IP login per provider; folder names resolve.
 

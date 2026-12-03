@@ -82,7 +82,7 @@ from typing import Any
 from urllib.parse import unquote_to_bytes
 
 import imapclient
-from imapclient.exceptions import IMAPClientAbortError, LoginError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.imapclient import _check_wire_args, join_message_ids, seq_to_parenstr_upper
 from imapclient.response_parser import parse_fetch_response
 
@@ -212,7 +212,10 @@ class BoundedIMAPClient(imapclient.IMAPClient):
             raise
         except imaplib.IMAP4.error:
             raise ResponseLost() from None
-        self._checkok("fetch", typ, raw)
+        try:
+            self._checkok("fetch", typ, raw)
+        except IMAPClientError:
+            raise ResponseUnreadable() from None  # tagged NO/BAD: the connection is still in step
         typ, raw = self._imap._untagged_response(typ, raw, "FETCH")
         if _raw_size(raw) > max_bytes:
             raise ResponseUnreadable()

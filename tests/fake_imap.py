@@ -27,6 +27,14 @@ class StructureUnreadable:
     """A ``Message.structure`` that the real client would refuse to parse (too deep, too wide)."""
 
 
+class StructureRefused:
+    """A ``Message.structure`` the server answers with a tagged ``NO``/``BAD`` completion; the
+    real ``BoundedIMAPClient.fetch_bounded`` turns that into ``ResponseUnreadable``."""
+
+    def __init__(self, typ: str = "NO", text: bytes = b"[SERVERBUG] Internal error"):
+        self.typ, self.text = typ, text
+
+
 class StructureLost:
     """A ``Message.structure`` the real client could not even read (connection out of step)."""
 
@@ -215,6 +223,9 @@ class FakeIMAP:
                 data.update(self._item(message, item))
             out[uid] = data
         structures = [d.get(b"BODYSTRUCTURE") for d in out.values()]
+        for s in structures:
+            if isinstance(s, StructureRefused):
+                refuse_like_the_real_client(s)
         if any(isinstance(s, StructureLost) for s in structures):
             raise ResponseLost()
         if any(isinstance(s, StructureUnreadable) for s in structures):
@@ -258,3 +269,24 @@ class Factory:
 
 
 
+
+
+class _RefusingImap:
+    def __init__(self, typ: str, text: bytes):
+        self.typ, self.text = typ, text
+
+    def _command(self, *args):
+        return "A1"
+
+    def _command_complete(self, name, tag):
+        return self.typ, [self.text]
+
+
+def refuse_like_the_real_client(refusal: StructureRefused) -> None:
+    from app.imap_backend import BoundedIMAPClient
+
+    client = object.__new__(BoundedIMAPClient)
+    client._imap = _RefusingImap(refusal.typ, refusal.text)
+    client.normalise_times = False
+    client.use_uid = True
+    client.fetch_bounded([1], ["BODYSTRUCTURE"], 4096)

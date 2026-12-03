@@ -74,6 +74,9 @@ All notable changes to this project are documented here. The format follows
     server (`tests/test_imap_sockets.py`).
 
 ### Security
+- EML-003b: a tagged `NO`/`BAD` reply to the `BODYSTRUCTURE` fetch no longer fails the whole search or
+  `get_message`; it is treated like an unreadable structure (hits kept with `attachments_unknown`,
+  `get_message` uses its whole-message fallback).
 - EML-003b review fixes:
   - One attacker-sent message can no longer make a mailbox unsearchable or a message unreadable:
     `BODYSTRUCTURE` is fetched apart from the headers and parsed only under a size bound, and any
