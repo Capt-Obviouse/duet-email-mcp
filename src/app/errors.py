@@ -82,3 +82,33 @@ class AccountNotFound(MailError):
 
 class Unavailable(MailError):
     category = UNAVAILABLE
+
+
+class FolderMissing(MailError):
+    category = FOLDER_MISSING
+
+
+class StaleId(MailError):
+    category = STALE_ID
+
+
+class NotFound(MailError):
+    category = NOT_FOUND
+
+
+class MailTimeout(MailError):
+    category = TIMEOUT
+
+
+class AuthFailed(MailError):
+    """The provider refused the login, or the circuit breaker refused to try again.
+
+    ``login_attempted`` is true only when a login was really sent and rejected: the service then
+    drops the cached password, so a corrected secret is read on the next call.
+    """
+
+    category = AUTH_FAILED
+
+    def __init__(self, *, login_attempted: bool = False):
+        super().__init__()
+        self.login_attempted = login_attempted

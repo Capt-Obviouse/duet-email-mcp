@@ -94,8 +94,8 @@ def test_search_criteria():
     empty = v.search_criteria()
     assert empty.query is None and empty.since is None and not empty.unread_only
     rejects("before", v.search_criteria, since="2026-11-16", before="2026-11-16")
-    rejects("from", v.search_criteria, sender="a\r\nb")
-    rejects("to", v.search_criteria, recipient="a\r\nb")
+    rejects("sender", v.search_criteria, sender="a\r\nb")
+    rejects("recipient", v.search_criteria, recipient="a\r\nb")
 
 
 # ---------------------------------------------------------------- drafts

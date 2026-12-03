@@ -137,15 +137,15 @@ def search_criteria(
     before: object = None,
     unread_only: object = None,
 ) -> SearchCriteria:
-    """Validated filters for ``search_messages``. Argument names are the tool's (``from``, ``to``)."""
+    """Validated filters for ``search_messages`` (argument names are the tool's)."""
     since_date = iso_date(since, "since")
     before_date = iso_date(before, "before")
     if since_date and before_date and since_date >= before_date:  # since inclusive, before exclusive
         raise InvalidArgument(argument="before")
     return SearchCriteria(
         query=search_text(query, "query", QUERY_MAX),
-        sender=search_text(sender, "from"),
-        recipient=search_text(recipient, "to"),
+        sender=search_text(sender, "sender"),
+        recipient=search_text(recipient, "recipient"),
         subject=search_text(subject, "subject"),
         since=since_date,
         before=before_date,

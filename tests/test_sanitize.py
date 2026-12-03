@@ -500,10 +500,19 @@ def test_untrusted_metadata_block():
     infos = [AttachmentInfo(f"f{i}.pdf", "application/pdf", i) for i in range(52)]
     block = s.untrusted_metadata(h, infos)
     assert s.UNTRUSTED_KEY == "untrusted"
-    assert set(block) == {"subject", "from", "reply_to", "to", "attachments", "attachments_more"}
+    assert set(block) == {"subject", "from", "reply_to", "to", "sent_date", "attachments", "attachments_more"}
+    assert block["sent_date"] == "2026-11-16T09:12:00Z" and "from_more" not in block
     assert block["to"][0] == "Alice <alice@example.com>" and block["attachments_more"] == 2
     assert "message_id" not in block and "<abc.123@example.org>" not in str(block)
     assert s.untrusted_metadata(s.HeaderFields()) == {}
+
+
+def test_from_more_counts_further_from_mailboxes():
+    h = s.parse_headers(b"From: A <a@example.com>, B <b@example.org>, c@example.net\r\n\r\n")
+    assert h.from_ == "A <a@example.com>" and h.from_more == 2
+    block = s.untrusted_metadata(h)
+    assert block["from"] == "A <a@example.com>" and block["from_more"] == 2
+    assert s.parse_headers(b"From: a@example.com\r\n\r\n").from_more == 0
 
 
 def test_from_is_self():
