@@ -4,9 +4,10 @@ MCP server that gives an AI assistant read and draft access to **several mailbox
 owns**, over IMAP/SMTP with per-account app passwords, on AWS Lambda. **Public from day one**
 (MIT): every committed file must be safe to publish.
 
-Status: early development. EML-001 (design), EML-002 (skeleton) and EML-003a (sanitiser) are
-merged; EML-003b (`ImapBackend`, `search_messages`, `get_message`) is in review. Read only; no
-live mailbox has been tested yet (EML-003c).
+Status: early development. EML-001 (design) is done; EML-002 (skeleton) is merged and deployed by
+the operator (not yet configured with mailboxes); EML-003a (sanitiser) is merged; EML-003b
+(`ImapBackend`, `search_messages`, `get_message`) is in review. Mail reading exists but has not been
+tested against a live mailbox (EML-003c). Read only; no drafts yet.
 
 ## Branching
 - **Main branch:** `master` (trunk-based; no dev branch). Feature branches `feature/EML-00N-desc`
@@ -90,7 +91,7 @@ Design: `docs/architecture/EML-001-architecture.md`. What exists (EML-002 to EML
   (`src/app/main.py:handler`) on AWS Lambda arm64, 1024 MB, 30 s, reserved concurrency 5
   (`ReservedConcurrency`), no VPC, exposed by a Function URL with auth type NONE. Deployed by AWS
   SAM (`template.yaml`; operator settings in the gitignored `samconfig.toml`, copied from
-  `samconfig.example.toml`). Not deployed yet.
+  `samconfig.example.toml`). Deployed by the operator; not yet configured with mailboxes.
 - **Routes:** `GET`/`HEAD /health` (public, touches nothing) and `/mcp` (POST only; other methods
   405). Everything else, including `/docs` and `/openapi.json`, needs a credential.
 - **Middleware (`main.py`):** authenticates every non-public request before any SSM (beyond the
@@ -149,45 +150,79 @@ Design: `docs/architecture/EML-001-architecture.md`. What exists (EML-002 to EML
   Gmail filter of only quotes before any network); an unknown or not-granted alias is
   `account_not_found`. `_fan_out` runs one worker thread per mailbox (cap 8) until the deadline
   (search 20 s, message 15 s); unfinished workers get `backend.abort(alias)` and count as
-  `timeout`; a real login rejection (`AuthFailed.login_attempted`) makes `CredentialStore.forget`
-  drop that password. An all-account search returns partial results with `truncated`, `skipped`
-  (`timeout`, `auth_failed`, `unavailable`, `folder_missing`, `denied`) and a fixed `note`; a
-  one-account call raises that account's error. Results sort on the server's arrival time
+  `timeout`. Any `AuthFailed` (a rejected login, or the breaker refusing the same password) calls
+  `CredentialStore.forget(alias)`: the secret is re-read on the next call, at most once a minute,
+  so a corrected secret is picked up within about a minute. An all-account search returns what
+  finished plus `skipped` (list of `{account, reason}`, reasons `timeout`, `auth_failed`,
+  `unavailable`, `folder_missing`, `denied`) and a fixed `note`; a one-account call raises that
+  account's error. `skipped` and `truncated` are different signals: `skipped` = a mailbox could not
+  be searched; `truncated` = more messages may match than `limit` (the merged list was cut, or a
+  mailbox returned `limit` hits). Search has no paging: narrow with `since`/`before`. Results sort on the server's arrival time
   (`INTERNALDATE`, shown as `date`), never the sender's `Date` (`untrusted.sent_date`). Every
   header string goes under `untrusted` and the body through `render_body` (fenced); output shapes
-  are in `docs/planning/stories/EML-003b.md`. Audit: `note_call(account=<alias or *>,
-  accounts_ok=, accounts_skipped=, partial=)`.
+  are in `docs/planning/stories/EML-003b.md`. `search_messages` returns `results` (each: `id`,
+  `account`, `folder`, `date`, `unread`, `attachments` or `attachments_unknown`, `untrusted`),
+  `truncated`, and when relevant `skipped`, `note`, `untrusted_content`. `get_message` returns the
+  headers under `untrusted`, optional `auth`/`reply_to_differs`/`from_is_self`, the fenced `body`,
+  `body_chars_total`, `body_truncated`, `next_offset` (pass as `offset` for the next page),
+  `source`, `hidden_text_note`, `unread_before`, `untrusted_content`. Audit: `note_call(account=<alias
+  or *>, accounts_ok=, accounts_skipped=, partial=, failed=)`: `partial` when some mailboxes were
+  skipped, `failed` (status `error`, the shared category or `unavailable`) when every mailbox was.
 - **Backend seam (`backend.py`):** `MailBackend` protocol (`search`, `fetch`, `append_draft`,
   `abort`, `close`), each mail method with a required `allowed=` keyword checked again by
   `ensure_allowed`; result dataclasses carry primitives and raw bytes (`MessageSummary`,
   `MessageDetail` with `internal_date`, `DraftRef`, `SearchCriteria`, `AttachmentInfo`). Unit tests
   use `tests/conftest.py` `FakeBackend` (`make_app` never builds the real one) and an autouse
   fixture that refuses non-loopback sockets.
-- **IMAP (`imap_backend.py`, `imap_search.py`):** `ImapBackend` is the only importer of
-  `imapclient` (transport only). TLS fails closed: `implicit` or `starttls` with a verifying
-  context (`tls_context`: certificate and host name, TLS 1.2 minimum); STARTTLS missing, refused or
-  failing, or `LOGINDISABLED`, ends the connection before LOGIN; capabilities re-read after the
-  upgrade. Timeouts: connect + TLS + login 8 s, every command min(10 s, remaining budget) via the
-  socket timeout, `NOOP` probe 3 s. Per-alias connection cache: checked out by the worker using it,
-  reused only if idle under `IMAP_REUSE_SECONDS` (300, 0 disables, max 3600), same host, port, TLS,
-  user and password (HMAC fingerprint), and `NOOP` succeeds; shut down after any error, timeout,
-  abort or a finish past the deadline. Login breaker: a tagged `NO` to LOGIN blocks that alias with
-  that password for 600 s (`auth_failed` without a connection); a changed password may try at once;
-  a dropped connection or `BAD` does not trip it. All IMAP goes through `_ReadOnlySession`:
-  `CAPABILITY`, `STARTTLS`, `LOGIN`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` with an item
-  allowlist (`BODY.PEEK[...]` only), `NOOP`, `LOGOUT`; there is no write command on the path
-  (`append_draft` is `unavailable` until EML-004). Folders: configured or preset name if `LIST`
-  shows it selectable, else RFC 6154 `\Sent`/`\Drafts`/`\All`, else `folder_missing`.
-  `UIDVALIDITY` mismatch is `stale_id`, a missing UID `not_found`. Caps: search hits fetch
-  `HEADER.FIELDS (FROM SUBJECT DATE)` 16 KiB; a message fetches `HEADER` 64 KiB, `BODYSTRUCTURE`
-  and one text part (`text/plain` preferred, else `text/html`) `<0.262144>`, transfer encoding
-  removed leniently; attachments are listed from `BODYSTRUCTURE` (RFC 2231 names) and never
-  fetched; an unusable structure (bad shape, depth over 12, over 200 parts) falls back to
-  `BODY.PEEK[]<0.262144>` parsed with stdlib `email`. Search (`imap_search.py`): `X-GM-RAW` for
-  Google accounts that advertise `X-GM-EXT-1`, else `SEARCH`; all-ASCII criteria are one line
-  quoted by `imap_quote` (never the library's quoting), any non-ASCII value makes every value a
-  literal under `CHARSET UTF-8`. Library and socket errors map to `unavailable`/`timeout` and are
-  logged by type name only.
+- **IMAP (`imap_backend.py`, `imap_search.py`, `logsafe.py`):** `ImapBackend` is the only importer
+  of `imapclient` (transport only). The module docstring has the full rules; the load-bearing ones:
+  - *TLS fails closed:* `implicit` or `starttls` with a verifying context (`tls_context`:
+    certificate and host name, TLS 1.2 minimum); STARTTLS missing, refused or failing, or
+    `LOGINDISABLED`, ends the connection before LOGIN; capabilities are re-read after the upgrade.
+    No plaintext path, no skip-verify flag.
+  - *Time:* the whole connect phase (DNS, TCP, TLS, greeting, STARTTLS, LOGIN) is at most 8 s and
+    never beyond the call's budget, each step using what is left; commands min(10 s, budget);
+    `NOOP` probe 3 s. DNS runs in a daemon thread. Sockets are tracked from creation so `abort`
+    can shut one down mid-handshake or mid-command (a blocked `connect()` just times out at the
+    budget).
+  - *Connection cache* per alias: checked out by the one worker using it, reused only if idle
+    under `ImapReuseSeconds` (`IMAP_REUSE_SECONDS`, default 300, 0 disables, max 3600), same host,
+    port, TLS, user and password (HMAC fingerprint, per-process key), and `NOOP` succeeds; shut
+    down after any error, timeout or abort. Each operation issues its own `EXAMINE`.
+  - *Breaker:* only a definite login rejection (tagged `NO`, with `[AUTHENTICATIONFAILED]`, any
+    non-transient code, or none) blocks that alias with that password for 600 s (`auth_failed`
+    without a connection); a different password may try at once. Transient `NO` codes
+    (`UNAVAILABLE`, `INUSE`, `LIMIT`, `SERVERBUG`, `TRYLATER`), `BAD`, a dropped connection or a
+    timeout are `unavailable`/`timeout` and trip nothing.
+  - *Read only:* all IMAP goes through `_ReadOnlySession`: `CAPABILITY`, `STARTTLS`, `LOGIN`,
+    `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` with an item allowlist (`BODY.PEEK` only, nothing
+    is marked read), `NOOP`, `LOGOUT`. No write command exists on the path (`append_draft` is
+    `unavailable` until EML-004).
+  - *Folders:* the configured or preset name if `LIST` shows it selectable, else the RFC 6154
+    `\Sent`/`\Drafts`/`\All` attribute, else `folder_missing`. The `LIST` result is cached 10
+    minutes per connection and re-read once when a folder cannot be resolved from the cache.
+    `UIDVALIDITY` mismatch is `stale_id`, a missing UID `not_found`.
+  - *Caps and BODYSTRUCTURE (sender-controlled):* search hits fetch `FROM SUBJECT DATE` headers
+    (16 KiB); a message fetches `HEADER` (64 KiB) and one text part (`text/plain` preferred, else
+    `text/html`, `<0.262144>`); attachments are metadata from `BODYSTRUCTURE` and never fetched
+    (an inline part with a `Content-ID` is not counted). `BODYSTRUCTURE` is fetched on its own
+    through `fetch_bounded`, which refuses a response over 512 KiB (search batch) or 128 KiB (one
+    message) and turns any parse failure, including `RecursionError`, into `ResponseUnreadable`
+    with the connection intact. Depth over 12 or over 200 parts is unusable. Then search retries
+    per message and leaves `attachments=None` (shown as `attachments_unknown`) instead of failing
+    the mailbox, and `get_message` falls back to `BODY.PEEK[]<0.262144>` parsed with stdlib
+    `email`. A response `imaplib` cannot read at all (`ResponseLost`) drops the connection; the
+    fallback then runs on a fresh one.
+  - *Search (`imap_search.py`, pure functions):* Google accounts that advertise `X-GM-EXT-1` get
+    one `X-GM-RAW` value (the free `query` keeps Gmail operators; field filters become
+    `from:"..."` with quotes and backslashes removed; dates `after:`/`before:`); others get RFC 3501
+    keys. All-ASCII criteria are one line of quoted strings built by `imap_quote` (never the
+    library's quoting, which would send `{5}` or `x)` as an atom); any non-ASCII value makes every
+    value an IMAP literal under `CHARSET UTF-8`.
+  - *Logging:* library and socket exceptions are logged by type name only, never their text.
+    `logsafe.quiet_loggers` pins the `imapclient` loggers (protocol trace, headers and bodies at
+    DEBUG) and the `mcp` loggers to WARNING and cuts every line to its template plus the exception
+    type, so a DEBUG root logger (`AWS_LAMBDA_LOG_LEVEL`) cannot switch the trace on.
 - **MCP (`mcp_server.py`):** official `mcp` SDK 2.3.0 `MCPServer`, stateless streamable HTTP with
   JSON responses (a fresh session manager per request, no `Mcp-Session-Id`), imported on the first
   `/mcp` request only (`LazyMCPEndpoint`). DNS-rebinding protection is off (public URL, header
@@ -239,8 +274,8 @@ Design: `docs/architecture/EML-001-architecture.md`. What exists (EML-002 to EML
   `accounts.ALIAS_BODY`). `validators.py`: tool-argument validators that raise
   `InvalidArgument(argument=...)` and never echo values; `accounts.is_address` is public for them.
   Everything is linear in its input; the tests time cap-sized worst cases.
-- **Not built yet:** drafts (EML-004), Cognito and RFC 9728 metadata (EML-005); nothing has run
-  against a live provider (EML-003c).
+- **Not built yet:** drafts (EML-004), Cognito and RFC 9728 metadata (EML-005), and the live
+  provider check (EML-003c): nothing has run against a real mailbox.
 
 ## Dependencies
 - `src/requirements.in` is the source (fastapi, mangum, pydantic, mcp; boto3 comes from the Lambda
@@ -254,8 +289,10 @@ Design: `docs/architecture/EML-001-architecture.md`. What exists (EML-002 to EML
 ## Testing
 - Setup: `~/.pyenv/versions/3.12.9/bin/python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt`
 - Run: `.venv/bin/python -m pytest` (SSM, Secrets Manager and IMAP are faked; sockets other than
-  loopback are refused).
-- IMAP integration (opt-in, needs Docker and openssl): `IMAP_IT=1 .venv/bin/python -m pytest
+  loopback are refused). `tests/test_imap_sockets.py` runs the real `imapclient` against a local
+  stalling TLS server and needs `openssl` (it skips without it). The 13 Dovecot tests skip unless
+  `IMAP_IT=1`.
+- IMAP integration (opt-in, needs Docker and openssl; starts and removes its own container): `IMAP_IT=1 .venv/bin/python -m pytest
   tests/integration`. The fixture starts one `dovecot/dovecot:2.3.21` container named
   `duet-email-mcp-it-<random>` on random 127.0.0.1 ports with a per-run self-signed certificate and
   password, seeds it with the hostile fixtures, records every command the client sends (no write
