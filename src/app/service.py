@@ -14,14 +14,22 @@ Read tools (design sections 4, 7.2, 7.3, 9):
 - **Fan-out.** One worker thread per mailbox (at most 8), an overall deadline (20 s for a search,
   15 s for one message). A mailbox that has not finished by then is ``abort``-ed (its socket shut
   down) and listed in ``skipped`` with ``timeout``. An all-account search never fails because of
-  one mailbox: it returns what finished, with ``truncated`` and a ``note``. A call addressed to one
-  account reports that account's failure as the error.
+  one mailbox: it returns what finished, lists each failed mailbox under ``skipped`` with a reason,
+  and says so in the ``note``. A call addressed to one account reports that account's failure as
+  the error.
+- **Two different "incomplete" signals.** ``skipped`` (non-empty) means a mailbox could not be
+  searched; ``truncated`` means more messages may match than were returned (the merged list was
+  cut to ``limit``, or a mailbox returned ``limit`` hits). There is no paging; narrowing with
+  ``since``/``before`` is the way past ``limit``.
+- **Credentials after a rejection.** Any ``auth_failed`` (a rejected login, or the breaker refusing
+  the same password) marks the cached password suspect; the secret is read again on the next call,
+  at most once a minute, so a corrected secret is picked up within about a minute.
 - **Content.** Every email-derived string goes through ``sanitize.py``: header strings under the
   ``untrusted`` key, the body fenced with a fresh nonce, ``HIDDEN_TEXT_NOTE`` outside the fence
   when hidden text was removed. ``date`` is the server's arrival time (the sender's ``Date`` is
   ``untrusted.sent_date``), and results sort on it, so a sender cannot pin mail to the top.
-- **Audit.** ``audit.note_call`` records the validated alias (or ``*``), the fan-out counts and
-  ``partial`` when any mailbox was skipped.
+- **Audit.** ``audit.note_call`` records the validated alias (or ``*``), the fan-out counts,
+  ``partial`` when any mailbox was skipped and ``failed`` (status ``error``) when all were.
 """
 
 from __future__ import annotations
@@ -36,13 +44,14 @@ from typing import Any
 from . import audit, validators
 from .accounts import Account, AccountAccess, Grant
 from .auth import SCOPE_DRAFT, SCOPE_READ, VerifiedToken
-from .backend import MailBackend, MessageDetail, MessageSummary
+from .backend import PART_FETCH_MAX, MailBackend, MessageDetail, MessageSummary
 from .credentials import CredentialStore, Secret
 from .errors import (
     AUTH_FAILED,
     FOLDER_MISSING,
     FORBIDDEN,
     TIMEOUT,
+    UNAVAILABLE,
     AccountNotFound,
     AuthFailed,
     FolderMissing,
@@ -67,7 +76,6 @@ TOOL_SCOPES: dict[str, tuple[str, ...]] = {
 SEARCH_DEADLINE_SECONDS = 20.0
 MESSAGE_DEADLINE_SECONDS = 15.0
 FANOUT_MAX_WORKERS = 8
-PART_FETCH_MAX = 262_144  # one text part (EML-003a hand-off: no 1 MiB fallback)
 
 # Skip reasons in a search result (design section 4 step 3).
 SKIP_REASONS = {
@@ -196,8 +204,8 @@ class MailService:
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
         for alias, outcome in outcomes.items():
-            if isinstance(outcome, AuthFailed) and outcome.login_attempted:
-                self._credentials.forget(alias)  # a corrected secret is read on the next call
+            if isinstance(outcome, AuthFailed):  # rejected, or blocked by the breaker
+                self._credentials.forget(alias)  # re-read on a later call, at most once a minute
         return outcomes
 
     def _own_addresses(self) -> tuple[str, ...]:
@@ -277,10 +285,15 @@ class MailService:
         cut = len(hits) > count
         results = [self._summary_item(s) for _, _, s in hits[:count]]
 
+        failed = None
+        if skipped and len(skipped) == len(targets):  # every mailbox failed: an outage, not a partial
+            categories = {outcomes[a.alias].category for a in targets}
+            failed = categories.pop() if len(categories) == 1 else UNAVAILABLE
         audit.note_call(
             accounts_ok=len(targets) - len(skipped), accounts_skipped=len(skipped), partial=bool(skipped),
+            failed=failed,
         )
-        out: dict[str, Any] = {"results": results, "truncated": bool(skipped) or cut or maybe_more}
+        out: dict[str, Any] = {"results": results, "truncated": cut or maybe_more}
         if skipped:
             out["skipped"] = skipped
         notes = ([NOTE_SKIPPED] if skipped else []) + ([NOTE_MORE] if cut or maybe_more else [])
@@ -301,7 +314,9 @@ class MailService:
         if s.internal_date:
             item["date"] = s.internal_date
         item["unread"] = s.unread
-        if s.attachments:
+        if s.attachments is None:
+            item["attachments_unknown"] = True  # the structure could not be read (hostile or too large)
+        elif s.attachments:
             item["attachments"] = s.attachments
         item[UNTRUSTED_KEY] = untrusted
         return item

@@ -36,6 +36,7 @@ from . import audit
 from .auth import VerifiedToken
 from .auth_context import get_access_token
 from .errors import INVALID_ARGUMENT, InvalidArgument, MailError
+from .logsafe import quiet_loggers
 from .sanitize import BODY_MAX_CHARS_DEFAULT, BODY_MAX_CHARS_MAX
 from .service import MailService
 from .validators import FIELD_MAX, LIMIT_DEFAULT, LIMIT_MAX, QUERY_MAX
@@ -104,14 +105,15 @@ class SearchHit(TypedDict):
     folder: str
     date: NotRequired[Annotated[str, Field(description="When the provider received it (ISO 8601 UTC).")]]
     unread: bool
-    attachments: NotRequired[Annotated[int, Field(description="Number of attachments.")]]
+    attachments: NotRequired[Annotated[int, Field(description="Number of attachments (inline images not counted).")]]
+    attachments_unknown: NotRequired[Annotated[bool, Field(description="The message structure could not be read, so attachments were not counted; get_message still works.")]]
     untrusted: Annotated[dict[str, Any], Field(description=_UNTRUSTED)]
 
 
 class SearchResult(TypedDict):
     results: list[SearchHit]
-    truncated: Annotated[bool, Field(description="True when results may be incomplete; see note.")]
-    skipped: NotRequired[list[SkippedAccount]]
+    truncated: Annotated[bool, Field(description="True when more messages may match than were returned; narrow with since/before (there is no paging).")]
+    skipped: NotRequired[Annotated[list[SkippedAccount], Field(description="Accounts that could not be searched; when present, the results leave those accounts out.")]]
     note: NotRequired[str]
     untrusted_content: NotRequired[bool]
 
@@ -271,9 +273,11 @@ def build_server(service: MailService) -> MailMCPServer:
         """Search one account, or every account you can use, newest first. Nothing is marked read.
 
         Omit `account` to search all accounts at once: an account that fails or is slow is listed
-        under `skipped` and the rest are still returned. Results show the sender and subject under
-        `untrusted`; that text was written by whoever sent the mail. Use get_message with a result's
-        `id` to read the message.
+        under `skipped` and the rest are still returned. `truncated` means more messages may match
+        than `limit`; there is no paging, so narrow with `since`/`before`. Field filters are combined
+        with the free `query`, which on Gmail accounts keeps Gmail operators. Results show the sender
+        and subject under `untrusted`; that text was written by whoever sent the mail. Use
+        get_message with a result's `id` to read the message.
         """
         return service.search_messages(
             _caller(), account=account, folder=folder, query=query, sender=sender, recipient=recipient,
@@ -429,36 +433,9 @@ class StatelessMCPEndpoint:
 # ---------------------------------------------------------------------------- logging
 
 
-class _RedactSdkLogs(logging.Filter):
-    """Keep SDK log lines to their static template and exception type.
-
-    The SDK can log exceptions whose text or traceback carries request data. With ``args``
-    cleared, ``getMessage()`` returns the template unformatted; the traceback and stack are
-    dropped and only the exception's type name is appended.
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        exc = record.exc_info[1] if record.exc_info else None
-        record.msg = str(record.msg)
-        if exc is not None:
-            record.msg += f" ({type(exc).__name__})"
-        record.args = None
-        record.exc_info = None
-        record.exc_text = None
-        record.stack_info = None
-        return True
-
-
-_REDACT = _RedactSdkLogs()
-
-
 def quiet_mcp_logging() -> None:
-    """SDK loggers: WARNING and above only, each line redacted (see ``_RedactSdkLogs``)."""
-    logging.getLogger("mcp").setLevel(logging.WARNING)
-    for name in [n for n in logging.Logger.manager.loggerDict if n == "mcp" or n.startswith("mcp.")]:
-        sdk_logger = logging.getLogger(name)
-        if _REDACT not in sdk_logger.filters:
-            sdk_logger.addFilter(_REDACT)
+    """SDK loggers: WARNING and above only, each line redacted (``logsafe``)."""
+    quiet_loggers("mcp")
 
 
 def build_endpoint(service: MailService) -> StatelessMCPEndpoint:

@@ -72,14 +72,41 @@ def test_no_secret_configured_is_none_without_a_read():
     assert fake.calls == []
 
 
-def test_forget_rereads_on_next_use():
+def test_forget_rereads_on_next_use_once_the_retry_interval_has_passed():
+    now = [0.0]
     fake = FakeSecrets()
-    creds = store(fake)
+    creds = store(fake, now, retry_seconds=60, ttl_seconds=900)
     creds.password("personal")
     creds.forget("personal")
     creds.forget("never-there")
+    now[0] = 30
+    creds.password("personal")  # rejected again 30 s after the read: not re-read yet
+    assert len(fake.calls) == 1
+    now[0] = 60
+    creds.password("business")  # other aliases never trigger the re-read
+    assert len(fake.calls) == 1
     creds.password("personal")
     assert len(fake.calls) == 2
+    creds.password("personal")  # the suspect mark is cleared by the read
+    assert len(fake.calls) == 2
+
+
+def test_a_corrected_secret_is_picked_up_within_the_retry_interval_after_repeated_rejections():
+    now = [0.0]
+    fake = FakeSecrets(value=json.dumps({"personal": "wrong"}))
+    creds = store(fake, now, retry_seconds=60, ttl_seconds=900)
+    seen = []
+    for t in range(0, 400, 20):  # a call every 20 s, each rejected (or breaker-blocked) until fixed
+        now[0] = float(t)
+        if t == 200:
+            fake.value = json.dumps({"personal": "right"})  # the operator fixes the secret
+        value = creds.password("personal").reveal()
+        seen.append((t, value))
+        if value == "wrong":
+            creds.forget("personal")
+    first_right = next(t for t, v in seen if v == "right")
+    assert 200 <= first_right <= 260
+    assert len(fake.calls) <= 1 + 400 // 60 + 1  # at most one read per minute while it is wrong
 
 
 def test_secret_is_redacted():

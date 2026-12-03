@@ -137,7 +137,7 @@ def test_one_mailbox_failing_gives_partial_results_with_reasons():
     )
     out = service(backend).search_messages(API_KEY_TOKEN)
     assert [r["account"] for r in out["results"]] == ["personal"]
-    assert out["truncated"] is True and "incomplete" in out["note"]
+    assert out["truncated"] is False and "incomplete" in out["note"]  # failed accounts are `skipped`
     assert out["skipped"] == [{"account": "business", "reason": "auth_failed"},
                               {"account": "icloud", "reason": "timeout"},
                               {"account": "other", "reason": "unavailable"}]
@@ -171,17 +171,49 @@ def test_each_worker_gets_the_remaining_budget():
     assert 0 < backend.calls[0][5] <= 20.0
 
 
-def test_rejected_login_drops_the_cached_password_only_then():
+def test_auth_failure_rereads_the_secret_at_most_once_a_minute():
+    now = [0.0]
     secrets = FakeSecrets(json.dumps(ALL_PASSWORDS))
-    svc = service(Scripted(errors={"business": AuthFailed(login_attempted=True)}), secrets=secrets)
+    for attempted in (True, False):  # a rejected login, or the breaker refusing the same password
+        secrets.calls.clear()
+        creds = CredentialStore(SECRET_ID, fetch=secrets, clock=lambda: now[0])
+        ssm = FakeSSM()
+        svc = MailService(AccountAccess(PREFIX, ParameterReader(fetch=ssm)), creds,
+                          lambda: Scripted(errors={"business": AuthFailed(login_attempted=attempted)}))
+        now[0] = 0.0
+        svc.search_messages(API_KEY_TOKEN)
+        now[0] = 30.0
+        svc.search_messages(API_KEY_TOKEN)
+        assert len(secrets.calls) == 1  # not re-read within the minute
+        now[0] = 61.0
+        svc.search_messages(API_KEY_TOKEN)
+        assert len(secrets.calls) == 2  # a corrected secret would be used now
+
+
+def test_other_failures_never_reread_the_secret():
+    secrets = FakeSecrets(json.dumps(ALL_PASSWORDS))
+    svc = service(Scripted(errors={"business": Unavailable(), "icloud": MailTimeout()}), secrets=secrets)
     svc.search_messages(API_KEY_TOKEN)
-    svc.search_messages(API_KEY_TOKEN, account="personal")
-    assert len(secrets.calls) == 2  # re-read after forget
-    secrets2 = FakeSecrets(json.dumps(ALL_PASSWORDS))
-    svc2 = service(Scripted(errors={"business": AuthFailed(login_attempted=False)}), secrets=secrets2)
-    svc2.search_messages(API_KEY_TOKEN)
-    svc2.search_messages(API_KEY_TOKEN, account="personal")
-    assert len(secrets2.calls) == 1
+    svc.search_messages(API_KEY_TOKEN)
+    assert len(secrets.calls) == 1
+
+
+def test_attachment_count_unknown_is_flagged_not_hidden():
+    backend = Scripted(hits={"personal": [summary("personal", 1, "2026-11-01T00:00:00Z", attachments=None),
+                                          summary("personal", 2, "2026-11-02T00:00:00Z", attachments=0)]})
+    results = service(backend).search_messages(API_KEY_TOKEN, account="personal")["results"]
+    assert [r.get("attachments_unknown") for r in results] == [None, True]
+    assert "attachments" not in results[0] and "attachments" not in results[1]
+
+
+def test_skipped_and_truncated_are_separate_signals():
+    backend = Scripted(hits={a: [summary(a, 1, "2026-11-01T00:00:00Z")] for a in ACCOUNTS},
+                       errors={"business": MailTimeout()})
+    out = service(backend).search_messages(API_KEY_TOKEN)
+    assert out["truncated"] is False and out["skipped"] == [{"account": "business", "reason": "timeout"}]
+    out = service(Scripted(hits={"personal": [summary("personal", i, f"2026-11-0{i}T00:00:00Z") for i in (1, 2)]}))\
+        .search_messages(API_KEY_TOKEN, account="personal", limit=2)
+    assert out["truncated"] is True and "skipped" not in out and "narrow the filters" in out["note"]
 
 
 # ---------------------------------------------------------------- search: one account, validation
@@ -320,6 +352,18 @@ def test_search_over_mcp_partial_audit_line(logs):
     assert line["accounts_ok"] == 3 and line["accounts_skipped"] == 1
     text = logs.text
     assert "canary-query" not in text and "secret-subject" not in text and "pw-" not in text
+
+
+@pytest.mark.parametrize("errors, error_class", [
+    ({a: MailTimeout() for a in ACCOUNTS}, "timeout"),
+    ({"personal": MailTimeout(), "business": AuthFailed(), "icloud": Unavailable(), "other": Unavailable()}, "unavailable"),
+])
+def test_search_where_every_account_fails_is_audited_as_an_error(logs, errors, error_class):
+    result = call(mcp_client(Scripted(errors=errors)), "search_messages", {})
+    assert result["isError"] is False and len(result["structuredContent"]["skipped"]) == len(ACCOUNTS)
+    line = audit_lines(logs)[-1]
+    assert line["status"] == "error" and line["error_class"] == error_class
+    assert line["accounts_ok"] == 0 and line["accounts_skipped"] == len(ACCOUNTS)
 
 
 def test_get_message_over_mcp_audit_names_the_alias_and_errors_never_echo(logs):
