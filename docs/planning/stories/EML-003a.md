@@ -4,7 +4,7 @@
 **Layer:** backend
 **Estimate:** M
 **Priority:** P1
-**Status:** In Review
+**Status:** Done
 **Visual:** none
 **Assign to:** Developer (then Security: email content handling)
 

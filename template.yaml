@@ -36,6 +36,14 @@ Parameters:
     Description: >-
       Accept the API key (X-API-Key, or a non-JWT Authorization Bearer) as the client api-key.
       "false" rejects it with 401 without reading SSM.
+  ImapReuseSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 3600
+    Description: >-
+      A warm IMAP connection is reused only if it has been idle for less than this many seconds
+      (after a NOOP probe succeeds). 0 opens a new connection for every call.
   ReservedConcurrency:
     Type: Number
     Default: 5
@@ -123,6 +131,7 @@ Resources:
           SSM_PREFIX: !Ref SsmPrefix
           CREDENTIALS_SECRET_ARN: !Ref CredentialsSecret
           ENABLE_API_KEY: !Ref EnableApiKey
+          IMAP_REUSE_SECONDS: !Ref ImapReuseSeconds
       FunctionUrlConfig:
         AuthType: NONE   # the app checks the API key itself, before any downstream call
       # An explicit role instead of SAM's generated one, whose AWSLambdaBasicExecutionRole could

@@ -55,7 +55,7 @@ def test_initialize_then_tools_list_round_trip(client):
     assert rpc(client, "initialize", INIT).status_code == 200
     rpc(client, "notifications/initialized", id=None)
     tools = rpc(client, "tools/list", {}).json()["result"]["tools"]
-    assert [t["name"] for t in tools] == ["list_accounts"]
+    assert [t["name"] for t in tools] == ["list_accounts", "search_messages", "get_message"]
     tool = tools[0]
     assert tool["inputSchema"]["type"] == "object" and not tool["inputSchema"].get("properties")
     assert tool["annotations"]["readOnlyHint"] is True

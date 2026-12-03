@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Iterable
 
@@ -94,7 +95,17 @@ class Deps:
         )
         self.access = AccountAccess(settings.ssm_prefix, parameters)
         self._backend = backend
-        self.service = MailService(self.access, credentials, lambda: self._backend)
+        self._backend_lock = threading.Lock()
+        self.service = MailService(self.access, credentials, self.backend)
+
+    def backend(self) -> MailBackend:
+        """The mail backend, built on first use (imports ``imapclient``), so list-only calls skip it."""
+        with self._backend_lock:
+            if self._backend is None:
+                from .imap_backend import ImapBackend
+
+                self._backend = ImapBackend(reuse_seconds=self.settings.imap_reuse_seconds)
+            return self._backend
 
 
 class LazyMCPEndpoint:

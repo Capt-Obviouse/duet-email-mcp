@@ -12,7 +12,10 @@ all (so no stack update can ever overwrite the passwords); the operator fills it
   the only way to the plain text and is meant for the IMAP login call only.
 - Never logged: problems log a fixed sentence and the exception type, never the secret id
   (an ARN carries the account id), a value, a key or exception text.
-- ``forget(alias)`` drops one cached password, e.g. after the provider rejects the login.
+- ``forget(alias)`` marks one cached password as suspect, e.g. after the provider rejects the
+  login (or the breaker refuses to try it again): the next ``password()`` for that alias reads the
+  secret again, but never sooner than 60 s after the previous read, so a wrong password is not
+  re-read on every call and a corrected one is picked up within about a minute.
 """
 
 from __future__ import annotations
@@ -129,18 +132,22 @@ class CredentialStore:
         self._values: dict[str, Secret] = {}
         self._read_at: float | None = None
         self._good = False
+        self._suspect: set[str] = set()
 
     def password(self, alias: str) -> Secret | None:
         """The app password for ``alias``, or ``None`` if the secret has none (or cannot be read)."""
         with self._lock:
+            if alias in self._suspect and self._read_at is not None and self._clock() - self._read_at >= self._retry:
+                self._read_at = None  # re-read now: the operator may have corrected it
             self._refresh_if_due()
             return self._values.get(alias)
 
     def forget(self, alias: str) -> None:
-        """Drop one cached password; the next ``password()`` for it re-reads the secret."""
+        """Mark one cached password as suspect: re-read the secret on the next ``password()`` for
+        it, once at least ``retry_seconds`` have passed since the previous read."""
         with self._lock:
-            if self._values.pop(alias, None) is not None:
-                self._read_at = None
+            if alias in self._values:
+                self._suspect.add(alias)
 
     def _refresh_if_due(self) -> None:
         now = self._clock()
@@ -151,6 +158,7 @@ class CredentialStore:
         self._read_at = now
         self._values = self._load()
         self._good = bool(self._values)
+        self._suspect.clear()
 
     def _load(self) -> dict[str, Secret]:
         if not self._secret_id:

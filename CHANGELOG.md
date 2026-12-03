@@ -46,8 +46,48 @@ All notable changes to this project are documented here. The format follows
   - `message_ids.py`: strict `alias.folder.uidvalidity.uid` parser and formatter.
   - `validators.py`: argument validators for search, `get_message` and `create_draft`.
   - Hostile-mail fixtures and bounded random fuzz tests.
+- EML-003b IMAP read path:
+  - `ImapBackend` (`imapclient` 4.3.0, pinned with hashes): implicit TLS or STARTTLS, both
+    fail closed with certificate and host name checks and TLS 1.2 minimum; one 8 s budget for the
+    whole connect phase (DNS, TCP, TLS, greeting, STARTTLS, login), per-command timeouts bounded by
+    the call's budget; a per-container connection cache with an idle limit (`IMAP_REUSE_SECONDS`,
+    template parameter `ImapReuseSeconds`, default 300) and a `NOOP` probe, never reused after an
+    error, timeout or abort; a 600 s failed-login breaker per mailbox and password that trips only
+    on a definite rejection (transient `[UNAVAILABLE]`/`[INUSE]`/`[LIMIT]`/`[SERVERBUG]` refusals
+    are `unavailable`).
+  - Read only by construction: `EXAMINE` and `BODY.PEEK` through a guard that offers no write
+    command, so reading never marks mail as read.
+  - Folder resolution by configured name or RFC 6154 special-use flag; `UIDVALIDITY` in every id
+    (`stale_id` on a mismatch); fetch caps of 16 KiB (search headers), 64 KiB (message header)
+    and 256 KiB (one text part, or the whole-message fallback); attachments listed, never fetched.
+  - Search arguments built and quoted by our own code (`imap_search.py`): `X-GM-RAW` for Google
+    accounts, IMAP `SEARCH` elsewhere, UTF-8 literals for non-ASCII values.
+  - Tools `search_messages` (one account or all at once, newest first by arrival time) and
+    `get_message` (fenced plain-text body with paging, sanitised headers under `untrusted`,
+    attachment metadata), both `mail.read`.
+  - All-account fan-out: one thread per mailbox, 20 s deadline, slow mailboxes aborted (their
+    sockets shut down in every phase, including the TLS handshake), partial results with `skipped`
+    reasons and a note; `truncated` means only that more messages may match. Audit lines record
+    the alias, counts and `partial`, or `error` when every mailbox failed.
+  - Opt-in Dovecot integration tests (`IMAP_IT=1`) seeded with the hostile fixtures, including
+    1500-deep and 20 000-part MIME messages; real-socket stall tests against a loopback TLS
+    server (`tests/test_imap_sockets.py`).
 
 ### Security
+- EML-003b: a tagged `NO`/`BAD` reply to the `BODYSTRUCTURE` fetch no longer fails the whole search or
+  `get_message`; it is treated like an unreadable structure (hits kept with `attachments_unknown`,
+  `get_message` uses its whole-message fallback).
+- EML-003b review fixes:
+  - One attacker-sent message can no longer make a mailbox unsearchable or a message unreadable:
+    `BODYSTRUCTURE` is fetched apart from the headers and parsed only under a size bound, and any
+    parse failure (including `imapclient`'s `RecursionError` on deep nesting) leaves that hit with
+    `attachments_unknown` or takes the capped whole-message fallback (on a fresh connection if
+    needed); a fallback the stdlib parser cannot handle shows the raw text, fenced.
+  - `imapclient` and `imaplib` loggers are pinned to WARNING with the redaction filter, and the
+    protocol trace is discarded, so a DEBUG root logger cannot write mail data to the logs.
+  - RFC 2231 attachment names decode only through the sanitiser's charset allowlist.
+  - After an `auth_failed` the secret is re-read at most once a minute, so a corrected app
+    password is used within about a minute without hammering Secrets Manager.
 - EML-002 review fixes: the credentials secret is created with no value, retained on deletion
   and replacement, and named after the stack, so stored app passwords cannot be overwritten or
   orphaned; SSM and Secrets Manager calls have 2 s/3 s timeouts and 2 attempts; a missing,
@@ -99,3 +139,10 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - Recorded the EML-001 operator decisions (2026-11-19): optional reuse of an existing Cognito pool via `ExistingUserPoolId`, draft-only (no send tool planned), one JSON secret for credentials.
 - Backlog: EML-003 split into 003a, 003b and 003c; EML-002 grows to include account config, audit and `list_accounts`.
+- `HeaderFields` gains `from_more`; `untrusted_metadata` shows the sender's `Date` as
+  `sent_date`. Search filters are named `sender` and `recipient` (not `from`/`to`) [EML-003b].
+- `MailBackend` gains `abort(alias)`; `MessageDetail` gains `internal_date` [EML-003b].
+- `MessageSummary.attachments` may be `None` (unknown); inline images with a `Content-ID` are not
+  counted or listed as attachments; folder listings refresh after 10 minutes per connection;
+  `PART_FETCH_MAX` lives in `backend.py`; the client factory takes `remaining` and `track`
+  callables; the SDK log filter moved to `logsafe.py` [EML-003b].

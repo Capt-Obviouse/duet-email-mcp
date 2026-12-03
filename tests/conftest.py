@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from collections.abc import Sequence
 
 import pytest
@@ -92,6 +93,9 @@ class FakeBackend:
         ensure_allowed(account, allowed)
         return DraftRef(account=account.alias, uidvalidity=1, uid=1)
 
+    def abort(self, alias: str) -> None:
+        self.calls.append(("abort", alias))
+
     def close(self) -> None:
         self.calls.append(("close",))
 
@@ -109,9 +113,27 @@ def make_app(ssm: FakeSSM | None = None, secrets: FakeSecrets | None = None, bac
         parameters=ParameterReader(fetch=ssm),
         api_keys=ApiKeyStore(settings.ssm_prefix, fetch=ssm),
         credentials=CredentialStore(settings.credentials_secret_id, fetch=secrets),
-        backend=backend,
+        backend=backend if backend is not None else FakeBackend(),  # never the real IMAP backend
         token_verifier=token_verifier,
     )
+
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+_real_connect = socket.socket.connect
+
+
+def _guarded_connect(sock, address):
+    """No test may reach a real mail server: internet sockets connect to loopback only."""
+    if sock.family in (socket.AF_INET, socket.AF_INET6):
+        host = address[0] if isinstance(address, tuple) else address
+        if host not in _LOOPBACK:
+            raise OSError("network access is disabled in tests")
+    return _real_connect(sock, address)
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
 
 
 @pytest.fixture

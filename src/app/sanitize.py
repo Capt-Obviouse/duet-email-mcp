@@ -445,6 +445,7 @@ class HeaderFields:
     reply_to_differs: bool = False
     auth: dict[str, str | bool] | None = None  # see auth_summary: sender_verified is the signal
     from_is_self: bool = False  # the From address is one of the operator's own mailboxes
+    from_more: int = 0  # further From mailboxes beyond the first, which alone is shown
 
 
 def _first(boxes: list[Mailbox]) -> str | None:
@@ -503,6 +504,7 @@ def parse_headers(
         reply_to_differs=bool(reply_addrs) and reply_addrs != from_addrs,
         auth=auth_summary(get("Authentication-Results"), trusted),  # topmost only
         from_is_self=bool(from_addrs & own),
+        from_more=max(len(from_boxes) - 1, 0),
     )
 
 
@@ -516,19 +518,27 @@ def untrusted_metadata(
 
     Tool results put this under ``UNTRUSTED_KEY`` (``"untrusted"``), which the server
     instructions name as sender-written data, next to the fenced body. Keys are present only when
-    there is something to show: ``subject``, ``from``, ``reply_to``, ``to``/``cc`` (lists) with
-    ``to_more``/``cc_more`` counts, ``attachments`` with ``attachments_more``. The ``Message-ID``
-    header is deliberately absent (server-side threading only).
+    there is something to show: ``subject``, ``from`` (the first From mailbox) with ``from_more``
+    (how many more there are), ``reply_to``, ``to``/``cc`` (lists) with ``to_more``/``cc_more``
+    counts, ``sent_date`` (the sender's own ``Date`` header, which it may set to anything),
+    ``attachments`` with ``attachments_more``. The ``Message-ID`` header is deliberately absent
+    (server-side threading only).
     """
     out: dict[str, object] = {}
-    for key, value in (("subject", fields.subject), ("from", fields.from_), ("reply_to", fields.reply_to)):
+    for key, value in (("subject", fields.subject), ("from", fields.from_)):
         if value:
             out[key] = value
+    if fields.from_more:
+        out["from_more"] = fields.from_more
+    if fields.reply_to:
+        out["reply_to"] = fields.reply_to
     for key, addresses in (("to", fields.to), ("cc", fields.cc)):
         if addresses.items:
             out[key] = list(addresses.items)
         if addresses.more:
             out[f"{key}_more"] = addresses.more
+    if fields.date:
+        out["sent_date"] = fields.date
     if attachments is not None:
         items, more = attachment_list(attachments)
         if items:

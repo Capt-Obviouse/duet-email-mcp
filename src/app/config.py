@@ -31,6 +31,8 @@ class Settings:
     credentials_retry_seconds: float = 60.0
     # Requests with a larger declared body are refused (413) before they reach the MCP SDK.
     max_request_bytes: int = 262_144
+    # A warm IMAP connection is reused only if idle for less than this (design 3.3); 0 disables.
+    imap_reuse_seconds: float = 300.0
 
 
 @lru_cache(maxsize=1)
@@ -42,6 +44,7 @@ def get_settings() -> Settings:
         ssm_prefix=prefix,
         credentials_secret_id=os.environ.get("CREDENTIALS_SECRET_ARN", "").strip(),
         enable_api_key=_flag("ENABLE_API_KEY", os.environ.get("ENABLE_API_KEY", "true")),
+        imap_reuse_seconds=_seconds("IMAP_REUSE_SECONDS", os.environ.get("IMAP_REUSE_SECONDS", "300"), 3600),
     )
 
 
@@ -51,3 +54,14 @@ def _flag(name: str, value: str) -> bool:
     if normalised not in ("true", "false"):
         raise ValueError(f"{name} must be true or false")
     return normalised == "true"
+
+
+def _seconds(name: str, value: str, maximum: float) -> float:
+    """A number of seconds from 0 to ``maximum``; anything else fails the cold start."""
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be a number of seconds") from None
+    if not 0 <= seconds <= maximum:
+        raise ValueError(f"{name} must be from 0 to {maximum:g}")
+    return seconds

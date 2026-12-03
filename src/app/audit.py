@@ -10,7 +10,8 @@ A line looks like::
   or absent when no valid alias was addressed. A submitted value that is not a configured
   alias is never logged.
 - ``status`` is ``ok``, ``error``, ``denied`` (the caller may not do that) or ``partial`` (a
-  fan-out with skipped accounts), with ``error_class``: a fixed category from ``errors.py``,
+  fan-out with skipped accounts; a fan-out where every account was skipped is ``error``, with
+  their shared category or ``unavailable``), with ``error_class``: a fixed category from ``errors.py``,
   a protocol code (``unknown_tool``, ``unknown_parameter``) or, for an unexpected failure, the
   exception's type name. Never a message.
 - Fan-out calls add the counts ``accounts_ok`` and ``accounts_skipped`` (EML-003b).
@@ -42,7 +43,7 @@ from datetime import UTC, datetime
 from pydantic import ValidationError
 
 from .auth import METHOD_API_KEY, METHOD_OAUTH, VerifiedToken
-from .errors import FORBIDDEN, INVALID_ARGUMENT, MailError
+from .errors import CATEGORIES, FORBIDDEN, INVALID_ARGUMENT, MailError
 
 logger = logging.getLogger("mail.audit")
 
@@ -121,6 +122,7 @@ class AuditNote:
     accounts_ok: int | None = None
     accounts_skipped: int | None = None
     partial: bool = False
+    failed: str | None = None  # an error category: the call answered, but every account failed
 
 
 _note: ContextVar[AuditNote | None] = ContextVar("mail_audit_note", default=None)
@@ -143,6 +145,7 @@ def note_call(
     accounts_ok: int | None = None,
     accounts_skipped: int | None = None,
     partial: bool | None = None,
+    failed: str | None = None,
 ) -> None:
     """Records per-call audit values; a no-op outside a tool call. Pass only validated aliases."""
     note = _note.get()
@@ -156,10 +159,15 @@ def note_call(
         note.accounts_skipped = accounts_skipped
     if partial is not None:
         note.partial = partial
+    if failed is not None and failed in CATEGORIES:
+        note.failed = failed
 
 
 def final_outcome(outcome: Outcome, note: AuditNote) -> Outcome:
-    """``partial`` replaces ``ok`` when the service marked the call partial; failures stand."""
+    """``error`` (with the noted category) replaces ``ok`` when every account of a fan-out
+    failed, ``partial`` when some were skipped; failures stand."""
+    if outcome == OK and note.failed is not None:
+        return STATUS_ERROR, note.failed
     return (STATUS_PARTIAL, None) if outcome == OK and note.partial else outcome
 
 
