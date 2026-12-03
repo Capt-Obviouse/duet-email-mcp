@@ -303,7 +303,13 @@ def test_hostile_structures_never_break_search_or_reading(hostile_archive, backe
     assert set(hits) == {"Normal", "Deep", "Wide"}  # the mailbox stays searchable
     assert "attachments_unknown" not in hits["Normal"]
     for subject, marker in (("Normal", "NORMAL_BODY"), ("Deep", "DEEP_BODY"), ("Wide", "WIDE_BODY")):
-        message = svc.get_message(API_KEY_TOKEN, id=hits[subject]["id"])
-        assert marker in message["body"], subject
+        text, offset = "", 0
+        for _ in range(10):  # the deep message's raw text runs past one page
+            message = svc.get_message(API_KEY_TOKEN, id=hits[subject]["id"], max_chars=50_000, offset=offset)
+            text += message["body"]
+            if "next_offset" not in message:
+                break
+            offset = message["next_offset"]
+        assert marker in text, subject
     # The same connection keeps working afterwards.
     assert svc.search_messages(API_KEY_TOKEN, account="imaps", subject="Plain hello")["results"]
