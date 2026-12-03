@@ -14,8 +14,9 @@ Rules every implementation keeps:
   text, which can carry server responses.
 - Read operations never change mailbox state (``EXAMINE`` and ``BODY.PEEK`` in the IMAP backend).
 
-EML-002 has no implementation in the deployed code: no tool calls the backend yet, and
-``MailService`` reports ``unavailable`` if one is asked for before EML-003b lands.
+The implementation is ``imap_backend.ImapBackend`` (EML-003b). ``timeout`` is the call's whole
+budget in seconds; the service enforces the overall deadline too and calls ``abort(alias)`` for a
+worker that has not finished, which shuts that connection's socket so the thread unblocks.
 """
 
 from __future__ import annotations
@@ -51,8 +52,8 @@ class MessageSummary:
     folder: str  # logical name
     uidvalidity: int
     uid: int
-    headers: bytes  # raw header block (From, To, Subject, Date, Message-ID)
-    internal_date: str | None = None
+    headers: bytes  # raw header fields (From, Subject, Date)
+    internal_date: str | None = None  # server arrival time, ISO 8601 UTC
     unread: bool = False
     attachments: int = 0
 
@@ -73,7 +74,8 @@ class MessageDetail:
     uidvalidity: int
     uid: int
     headers: bytes
-    body: bytes = b""
+    internal_date: str | None = None  # server arrival time, ISO 8601 UTC
+    body: bytes = b""  # the chosen text part, transfer encoding already removed
     body_content_type: str = "text/plain"
     body_charset: str | None = None
     body_truncated: bool = False
@@ -128,8 +130,13 @@ class MailBackend(Protocol):
         timeout: float,
     ) -> DraftRef: ...
 
+    def abort(self, alias: str) -> None:
+        """Shut down any connection in use for ``alias`` (its call ran past the deadline). It is
+        never reused. Safe to call from another thread."""
+        ...
+
     def close(self) -> None:
-        """Close every cached connection (container shutdown, or after a deadline)."""
+        """Close every cached connection (container shutdown)."""
         ...
 
 
