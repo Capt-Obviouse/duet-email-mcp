@@ -116,6 +116,15 @@ container holds sockets that the server may have closed while frozen. Policy:
   is warm. Credentials are re-read when their cache expires (15 min); a revoked app password
   usually ends the server session anyway [A].
 
+**As built (EML-003b).** The cache lives in `ImapBackend` (one per container). The **worker thread
+checks a connection out itself** and returns it only after a clean finish within the budget; the
+coordinator never touches the cache (simpler, and one connection per thread by construction). A
+connection is reused only for the same host, port, TLS mode, user name and password fingerprint.
+The `LIST` result is kept per connection for 10 minutes and read again once when a folder cannot
+be resolved from a cached listing. `IMAP_REUSE_SECONDS` is the template parameter
+`ImapReuseSeconds` (0 to 3600). Every connection in use or being opened is registered as active,
+so `abort(alias)` reaches it from the first socket on (section 3.4).
+
 Risks: (a) leaked sessions when a container is reaped without `LOGOUT`; bounded because reserved
 concurrency 5 means at most 5 containers, so at most 5 sessions per account, under Gmail's
 documented per-account cap of 15 simultaneous IMAP connections [K]; (b) stale half-open sockets,
@@ -128,6 +137,16 @@ without another login attempt. This prevents the repeated bad-password pattern t
 provider lockouts and CAPTCHA challenges. It is per container; with 5 containers the worst case is
 5 attempts per 10 minutes per account.
 
+**As built (EML-003b).** The breaker is keyed by alias **and an HMAC fingerprint of the password**
+(per-process random key; no password material kept), so a corrected password may try at once. It
+trips only on a **definite rejection**: a tagged `NO` to `LOGIN` with `[AUTHENTICATIONFAILED]`,
+any other response code, or none. RFC 5530 transient codes (`[UNAVAILABLE]`, `[INUSE]`, `[LIMIT]`,
+`[SERVERBUG]`, and `[TRYLATER]`) are `unavailable` and trip nothing; a dropped connection, a
+timeout or a `BAD` neither. Any `auth_failed` (rejected, or refused by the breaker) marks the
+cached password suspect: the secret is read again on a later call, at most once a minute, so a
+corrected secret is picked up within about a minute. Two workers racing on the same alias can
+both try one login before either trips the breaker (two attempts, not more).
+
 ### 3.4 Timeouts and the 30 s limit
 
 | Limit | Value | Where |
@@ -135,13 +154,26 @@ provider lockouts and CAPTCHA challenges. It is per container; with 5 containers
 | Lambda function timeout | 30 s | template |
 | Overall deadline, `search_messages` | 20 s from request start | coordinator |
 | Single-mailbox budget, `get_message`, `create_draft` | 15 s | service |
-| Connect + TLS + login | 8 s | backend |
+| Connect phase: DNS + TCP + TLS + greeting + STARTTLS + login, in total | 8 s, never beyond the remaining budget | backend |
 | Any one IMAP command | 10 s, never beyond the remaining budget | `sock.settimeout(min(10, remaining))` before each command |
 | `NOOP` probe | 3 s | backend |
 
 Because blocking socket timeouts are set from the remaining budget, worker threads end
 themselves; the coordinator waits with `asyncio.wait(timeout=remaining)` as a second line.
 10 s of slack remains for formatting, audit and the response.
+
+**As built (EML-003b).** The coordinator is a `concurrent.futures.wait(timeout=remaining)` in the
+service (the tools already run in a worker thread). The backend opens the socket itself instead
+of letting `imapclient` do it: `getaddrinfo` runs in a daemon thread the worker stops waiting for
+at the budget (it has no timeout of its own; a leaked lookup ends at the resolver's timeout), then
+TCP connect, the TLS handshake and the greeting each get "what is left of the 8 s" as their socket
+timeout, and the socket is tracked from creation. At the deadline the coordinator calls
+`abort(alias)`, which shuts down whatever socket or session exists, so a worker blocked in the TLS
+handshake, the greeting or any command returns at once. A blocked `connect()` is not woken by a
+shutdown, but its timeout never passes the deadline. A worker that resumes after the deadline
+meets `remaining() <= 0` before `LOGIN` and before every command, so no credential is sent and no
+command is issued late. Real-socket tests (`tests/test_imap_sockets.py`) prove each stall ends in
+`timeout` within the budget and that abort frees the thread.
 
 ### 3.5 TLS modes
 
@@ -161,19 +193,30 @@ themselves; the coordinator waits with `asyncio.wait(timeout=remaining)` as a se
 2. Submit one task per effective account to a `ThreadPoolExecutor(max_workers=len(accounts))`
    (cap 8). Each task: get connection (reuse or connect), `EXAMINE` the logical folder, `SEARCH`,
    take the newest `limit` UIDs, fetch headers and BODYSTRUCTURE for those only, return summaries.
+   As built: headers, flags and `INTERNALDATE` in one fetch; `BODYSTRUCTURE` in a **separate,
+   bounded** fetch (section 7.2), so a hostile structure can cost a hit its attachment count but
+   never the mailbox its search.
 3. Wait until all finish or the 20 s deadline. Completed results are merged, sorted by date
    descending, cut to `limit` overall. Unfinished or failed accounts are listed in `skipped`
    with a fixed reason (`timeout`, `auth_failed`, `unavailable`, `folder_missing`, `denied`) and
    `truncated: true` plus a short `note` is set. Partial results are always better than an error.
+   As built: `skipped` alone signals failed accounts; `truncated` means only "more messages may
+   match than were returned" (the merge was cut to `limit`, or a mailbox returned `limit` hits).
+   A search where every account failed is still a result (all `skipped`) but is audited `error`.
 4. Threads, not asyncio: `imapclient` and `imaplib` block, six threads cost nothing, and the
    isolation of one slow mailbox is the point. A thread-safe rule: **a connection is used by one
    thread at a time** (one request per container, one task per alias), so no locks around sockets;
    the connection cache dict is touched only from the coordinator before and after the fan-out.
+   As built: the worker checks its connection out of and back into the cache under a lock
+   (section 3.3); the coordinator only calls `abort`.
 5. Ordering fairness: IMAP `SEARCH` returns UIDs ascending and there is no portable date sort
    (`SORT` is an optional extension, not offered by Gmail [K]). Per mailbox the newest `limit` UIDs
    are taken (UID order approximates arrival order), their headers fetched, and the final sort is
    on the parsed `Date`, falling back to `INTERNALDATE`. A message appended with an old date can
    therefore rank by arrival, which is acceptable and documented.
+   As built: the shown `date` and the sort key are the server's `INTERNALDATE` (arrival); the
+   sender's `Date` header is `untrusted.sent_date`. Sorting on a sender-chosen date would let any
+   sender pin a message to the top of every search.
 
 ## 5. Account configuration, allowlist and per-client limits
 
@@ -313,7 +356,7 @@ Only effective accounts for the caller; `access` is the caller's effective level
 | `account` | alias, optional | omitted = all effective accounts |
 | `folder` | enum `inbox` `sent` `drafts` `all_mail` | `inbox`; `all_mail` only where the account has it, else `folder_missing` for that account |
 | `query` | string, free text | max 200 chars |
-| `from`, `to`, `subject` | string | max 100 chars each |
+| `sender`, `recipient`, `subject` | string | max 100 chars each (as built: `sender`/`recipient`, because the SDK builds arguments from the Python signature and `from` is a keyword) |
 | `since`, `before` | ISO date `YYYY-MM-DD` | `since` inclusive, `before` exclusive |
 | `unread_only` | bool | false |
 | `limit` | int | default 10, max 25 |
@@ -329,6 +372,28 @@ Result:
 Item strings are sanitised and capped (from 120, subject 200 chars). Whole response is capped near
 30 KB; a snippet or preview is deliberately **not** in the first release (it needs a body fetch per
 hit; revisit after measuring).
+
+As built (EML-003b), the result is:
+```
+{"results": [{"id": "personal-gmail.inbox.1700000001.98765", "account": "personal-gmail",
+              "folder": "inbox", "date": "2026-11-16T09:12:00Z", "unread": true, "attachments": 2,
+              "untrusted": {"subject": "...", "from": "Name <a@example.org>", "from_more": 1,
+                            "sent_date": "..."}}],
+ "truncated": false, "skipped": [{"account": "icloud", "reason": "timeout"}], "note": "...",
+ "untrusted_content": true}
+```
+Every sender-written string sits under `untrusted`; `date` is the arrival time; there is no
+`message_id_header` (section 8). `attachments` counts leaves other than the chosen body that are
+`Content-Disposition: attachment`, carry a file name or are not text, but not an inline part with a
+`Content-ID` (an embedded image). `BODYSTRUCTURE` is attacker shaped (any sender controls the MIME
+tree; `imapclient` parses it recursively and fails with `RecursionError` near 1500 levels, and
+parses about 1 MB/s), so it is fetched on its own after the headers and parsed only when the raw
+response is at most 512 KiB for the batch (128 KiB per message); on any parse failure the batch is
+retried one message at a time, and a hit whose structure stays unreadable carries
+`attachments_unknown: true`. A timeout or lost connection in that phase keeps the hits with unknown
+counts. `truncated` means only "more may match" (no paging: narrow with `since`/`before`); failed
+accounts are in `skipped`. Field filters are combined with the free `query`, which keeps Gmail
+operators on Gmail accounts, so they are hints rather than guarantees there.
 
 **Mapping to IMAP.** Values are validated (no CR/LF/NUL, length caps, dates parsed to a date type
 and re-rendered as IMAP `DD-Mon-YYYY`), then:
@@ -360,6 +425,21 @@ header fields, choose parts, fetch the chosen text part with `BODY.PEEK[n]<0.262
 cap per part, so a 25 MB attachment is never downloaded). `text/plain` preferred; else `text/html`
 through the stripper. If `BODYSTRUCTURE` fails to parse, fall back to `BODY.PEEK[]<0.1048576>`
 parsed leniently with `email`. Never fetch an attachment part body.
+
+As built (EML-003b): the header block (64 KiB), flags, `INTERNALDATE` and `RFC822.SIZE` come in
+one fetch; `BODYSTRUCTURE` in a separate bounded fetch (128 KiB raw). The fallback is
+`BODY.PEEK[]<0.262144>` (256 KiB, EML-003a hand-off: no 1 MiB fallback) and is taken when the
+structure is unreadable, too large, deeper than 12 or wider than 200 parts; if the library could
+not even read the structure response (a line over imaplib's 1 MB limit) the connection is dropped
+and the fallback runs on a fresh one under the same deadline. If stdlib `email` cannot parse the
+fallback either (for example `RecursionError` on deep nesting), the raw text after the header block
+is shown, sanitised and fenced like any body. RFC 2231 file names are decoded only with the
+sanitiser's charset allowlist (no `utf-7` or `unicode_escape`).
+
+As built, the result nests every sender-written header under `untrusted` (`subject`, `from`,
+`from_more`, `reply_to`, `to`, `to_more`, `cc`, `cc_more`, `sent_date`, `attachments`,
+`attachments_more`) and adds `auth`, `reply_to_differs`, `from_is_self`, `next_offset` and
+`hidden_text_note` (outside the fence) where they apply; there is no `message_id_header`.
 
 Result:
 ```
@@ -422,6 +502,11 @@ strict regex; anything else is `invalid_argument`.
   `Message-ID` header travels with the message and is returned as `message_id_header`; a future
   `search_messages(message_id=...)` or the `query` can find it again. Gmail's `X-GM-MSGID` is
   stable across labels, but using it only for Google would split the id scheme; rejected for v1.
+  **As built (EML-003b): `message_id_header` is not returned** (no tool consumes it yet; EML-004
+  threads from our id server-side). A moved message is found again by searching (for example the
+  subject and sender with `since`/`before`, or `folder: all_mail` on Google accounts), which returns
+  a fresh id; `not_found` and `stale_id` both tell the model to search again. Revisit if a
+  cross-folder lookup tool is added.
 - Ids are not secrets and not signed: using an id still passes the effective-account check, so a
   forged id reaches no more than a search would.
 
