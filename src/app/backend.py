@@ -44,6 +44,11 @@ class SearchCriteria:
     unread_only: bool = False
 
 
+# One text part, and the whole-message fallback, are fetched up to this many bytes (EML-003a
+# hand-off: no 1 MiB fallback).
+PART_FETCH_MAX = 262_144
+
+
 @dataclass(frozen=True)
 class MessageSummary:
     """One search hit: header bytes for the service to decode and sanitise."""
@@ -55,7 +60,9 @@ class MessageSummary:
     headers: bytes  # raw header fields (From, Subject, Date)
     internal_date: str | None = None  # server arrival time, ISO 8601 UTC
     unread: bool = False
-    attachments: int = 0
+    # Attachments by BODYSTRUCTURE (inline images with a Content-ID not counted); ``None`` when
+    # the structure could not be read (hostile, too large or too deep), so the count is unknown.
+    attachments: int | None = 0
 
 
 @dataclass(frozen=True)

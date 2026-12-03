@@ -15,10 +15,20 @@ from datetime import UTC, datetime
 
 from imapclient.exceptions import LoginError
 
+from app.imap_backend import ResponseLost, ResponseUnreadable
+
 ALLOWED_METHODS = {
     "capabilities", "starttls", "login", "list_folders", "select_folder", "search", "fetch",
-    "noop", "logout", "shutdown", "socket",
+    "noop", "logout", "shutdown", "socket", "fetch_bounded",
 }
+
+
+class StructureUnreadable:
+    """A ``Message.structure`` that the real client would refuse to parse (too deep, too wide)."""
+
+
+class StructureLost:
+    """A ``Message.structure`` the real client could not even read (connection out of step)."""
 
 
 def text_leaf(subtype: str = "plain", *, charset: str = "utf-8", encoding: str = "7bit", size: int = 10,
@@ -191,6 +201,26 @@ class FakeIMAP:
         key = f"BODY[{section}]<0>" if m.group(2) else f"BODY[{section}]"
         return {key.encode(): data[:cap]}
 
+    def fetch_bounded(self, uids, items, max_bytes):
+        """Like ``BoundedIMAPClient.fetch_bounded``: the whole response is read first, then a
+        structure marked unreadable or lost raises as the real client would."""
+        self._enter("fetch_bounded", tuple(uids), tuple(items), max_bytes)
+        out = {}
+        for uid in uids:
+            message = self._folder().get(uid)
+            if message is None:
+                continue
+            data = {b"SEQ": uid}
+            for item in items:
+                data.update(self._item(message, item))
+            out[uid] = data
+        structures = [d.get(b"BODYSTRUCTURE") for d in out.values()]
+        if any(isinstance(s, StructureLost) for s in structures):
+            raise ResponseLost()
+        if any(isinstance(s, StructureUnreadable) for s in structures):
+            raise ResponseUnreadable()
+        return out
+
     def noop(self):
         self._enter("noop")
 
@@ -213,13 +243,14 @@ class Factory:
         self.next_fail: dict | None = None
         self.next_block: str | None = None
 
-    def __call__(self, host, port, implicit_tls, context, timeout):
-        self.args.append((host, port, implicit_tls, context, timeout))
+    def __call__(self, host, port, implicit_tls, context, remaining, track):
+        self.args.append((host, port, implicit_tls, context, remaining()))
         if self.connect_error is not None:
             raise self.connect_error
         client = FakeIMAP(self.box, implicit_tls=implicit_tls, fail=self.next_fail, block=self.next_block)
         self.next_fail, self.next_block = None, None
         self.made.append(client)
+        track(client.socket())
         return client
 
     def all_calls(self) -> list[tuple]:

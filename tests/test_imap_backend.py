@@ -29,7 +29,17 @@ from app.imap_backend import (
     _ReadOnlySession,
     tls_context,
 )
-from fake_imap import ALLOWED_METHODS, Factory, Mailbox, Message, basic_leaf, multipart, text_leaf
+from fake_imap import (
+    ALLOWED_METHODS,
+    Factory,
+    Mailbox,
+    Message,
+    StructureLost,
+    StructureUnreadable,
+    basic_leaf,
+    multipart,
+    text_leaf,
+)
 
 ACCOUNTS = parse_accounts(json.dumps({
     "plain": {"provider": "generic", "address": "me@example.info",
@@ -99,7 +109,7 @@ def only_read_only_commands(factory):
         assert call[0] in ALLOWED_METHODS, call
         if call[0] == "select_folder":
             assert call[2] is True
-        if call[0] == "fetch":
+        if call[0] in ("fetch", "fetch_bounded"):
             for item in call[2]:
                 assert not item.startswith("BODY[") and "RFC822" != item and "RFC822.TEXT" != item, item
 
@@ -590,7 +600,7 @@ def test_session_refuses_fetch_items_outside_the_allowlist(item):
 def test_session_has_no_write_commands():
     names = {n for n in dir(_ReadOnlySession) if not n.startswith("_")}
     assert names <= {"set_timeout", "capabilities", "starttls", "login", "list_folders", "examine", "search",
-                     "fetch", "noop", "logout", "shutdown"}
+                     "fetch", "fetch_bounded", "noop", "logout", "shutdown"}
 
 
 def test_close_logs_out_idle_connections(backend, factory):
@@ -599,3 +609,332 @@ def test_close_logs_out_idle_connections(backend, factory):
     assert ("logout",) in factory.made[0].calls
     search(backend)
     assert len(factory.made) == 2
+
+
+# ---------------------------------------------------------------- hostile structures (review M1 / W1)
+
+
+def deep_raw(depth: int) -> bytes:
+    """A FETCH response whose BODYSTRUCTURE is ``depth`` multiparts deep (as any sender can make)."""
+    leaf = b'("TEXT" "PLAIN" ("CHARSET" "us-ascii") NIL NIL "7BIT" 1 1 NIL NIL NIL NIL)'
+    return b"1 (UID 5 BODYSTRUCTURE " + b"(" * depth + leaf + b' "MIXED")' * depth + b")"
+
+
+def wide_raw(leaves: int) -> bytes:
+    leaf = b'("TEXT" "PLAIN" ("CHARSET" "us-ascii") NIL NIL "7BIT" 1 1 NIL NIL NIL NIL)'
+    return b"1 (UID 5 BODYSTRUCTURE (" + leaf * leaves + b' "MIXED"))'
+
+
+class StubImap:
+    """Just enough of imaplib for ``BoundedIMAPClient.fetch_bounded``: returns ``raw`` as the
+    untagged FETCH data, or raises ``error`` from the read."""
+
+    def __init__(self, raw=None, error=None):
+        self.raw, self.error, self.sent = raw, error, []
+
+    def _command(self, *args):
+        self.sent.append(args)
+        return "A1"
+
+    def _command_complete(self, name, tag):
+        if self.error is not None:
+            raise self.error
+        return "OK", [b"done"]
+
+    def _untagged_response(self, typ, data, name):
+        return typ, [self.raw]
+
+
+def bounded_client(raw=None, error=None):
+    from app.imap_backend import BoundedIMAPClient
+
+    client = object.__new__(BoundedIMAPClient)  # no socket: only fetch_bounded is exercised
+    client._imap = StubImap(raw, error)
+    client.normalise_times = False
+    client.use_uid = True
+    return client
+
+
+def test_fetch_bounded_parses_a_normal_structure():
+    data = bounded_client(deep_raw(3)).fetch_bounded([5], ["BODYSTRUCTURE"], 4096)
+    assert data[5][b"BODYSTRUCTURE"].is_multipart
+
+
+@pytest.mark.parametrize("raw", [deep_raw(1500), b"1 (UID 5 BODYSTRUCTURE ((((", b"1 (UID 5 BODYSTRUCTURE)"])
+def test_fetch_bounded_turns_library_parse_failures_into_unreadable(raw):
+    from app.imap_backend import ResponseUnreadable
+
+    with pytest.raises(ResponseUnreadable):  # 1500 deep: RecursionError inside imapclient's parser
+        bounded_client(raw).fetch_bounded([5], ["BODYSTRUCTURE"], 10**7)
+
+
+def test_fetch_bounded_refuses_to_parse_a_wide_structure():
+    from app.imap_backend import STRUCTURE_BATCH_MAX, ResponseUnreadable
+
+    raw = wide_raw(10_000)  # ~0.8 MB: about a second of parsing
+    assert len(raw) > STRUCTURE_BATCH_MAX
+    started = time.monotonic()
+    with pytest.raises(ResponseUnreadable):
+        bounded_client(raw).fetch_bounded([5], ["BODYSTRUCTURE"], STRUCTURE_BATCH_MAX)
+    assert time.monotonic() - started < 0.1  # refused before parsing
+
+
+def test_fetch_bounded_read_failure_is_lost_but_a_dropped_connection_stays_abort():
+    from app.imap_backend import ResponseLost
+
+    with pytest.raises(ResponseLost):  # e.g. imaplib's "got more than 1000000 bytes"
+        bounded_client(error=imaplib.IMAP4.error("got more than 1000000 bytes")).fetch_bounded([5], ["BODYSTRUCTURE"], 10)
+    with pytest.raises(imaplib.IMAP4.abort):
+        bounded_client(error=imaplib.IMAP4.abort("socket error")).fetch_bounded([5], ["BODYSTRUCTURE"], 10)
+
+
+def test_search_never_parses_bodystructure_with_the_headers(backend, factory):
+    search(backend)
+    header_fetch = next(c for c in factory.made[0].calls if c[0] == "fetch")
+    assert "BODYSTRUCTURE" not in header_fetch[2]
+    structure_fetch = next(c for c in factory.made[0].calls if c[0] == "fetch_bounded")
+    assert structure_fetch[2] == ("BODYSTRUCTURE",)
+
+
+@pytest.mark.parametrize("hostile", [StructureUnreadable(), StructureLost()])
+def test_one_hostile_structure_never_breaks_search(backend, factory, hostile):
+    factory.box.messages["INBOX"][4] = Message(HEADERS, hostile, internal_date=datetime(2026, 11, 4, tzinfo=UTC))
+    hits = search(backend)
+    assert [h.uid for h in hits] == [4, 3, 2, 1]  # every hit, headers intact
+    counts = {h.uid: h.attachments for h in hits}
+    if isinstance(hostile, StructureUnreadable):  # retried one by one: only that hit is unknown
+        assert counts == {4: None, 3: 0, 2: 1, 1: 0}
+        assert len(factory.made) == 1
+        search(backend)  # the connection is still in step and is reused
+        assert len(factory.made) == 1
+    else:  # the connection is out of step: every count unknown, the connection dropped
+        assert counts == {4: None, 3: None, 2: None, 1: None}
+        search(backend)
+        assert len(factory.made) == 2
+
+
+def test_search_structure_phase_out_of_budget_keeps_the_hits(factory, clock):
+    def make(*args):
+        client = Factory.__call__(factory, *args)
+        header_fetch = client.fetch
+
+        def fetch(uids, items):
+            out = header_fetch(uids, items)
+            clock.now += 30  # the header fetch used up the budget
+            return out
+
+        client.fetch = fetch
+        return client
+
+    backend = ImapBackend(client_factory=make, clock=clock)
+    hits = search(backend)
+    assert [h.attachments for h in hits] == [None, None, None]
+    assert not any(c[0] == "fetch_bounded" for c in factory.made[0].calls)
+
+
+@pytest.mark.parametrize("hostile", [StructureUnreadable(), StructureLost(), None])
+def test_get_message_with_hostile_structure_takes_the_whole_message_fallback(backend, factory, hostile):
+    raw = b"From: a@example.org\r\nContent-Type: text/plain\r\n\r\nfallback text"
+    factory.box.messages["INBOX"][20] = Message(HEADERS, hostile, raw=raw, size=len(raw))
+    detail = fetch(backend, uid=20)
+    assert detail.body == b"fallback text" and detail.headers == HEADERS
+    if isinstance(hostile, StructureLost):  # fallback ran on a fresh connection
+        assert len(factory.made) == 2 and factory.made[0].socket().closed.is_set()
+        assert any(c[0] == "fetch" and c[2] == ("BODY.PEEK[]<0.262144>",) for c in factory.made[1].calls)
+    else:
+        assert len(factory.made) == 1
+
+
+def test_get_message_fallback_elsewhere_still_checks_uidvalidity(backend, factory):
+    factory.box.messages["INBOX"][21] = Message(HEADERS, StructureLost(), raw=b"x")
+    real = Factory.__call__
+
+    def bump_validity(*args):
+        client = real(factory, *args)
+        if len(factory.made) == 2:
+            factory.box.uidvalidity = 8
+        return client
+
+    backend._factory = bump_validity
+    with pytest.raises(StaleId):
+        fetch(backend, uid=21)
+
+
+# ---------------------------------------------------------------- attachments and names
+
+
+def test_inline_images_with_content_id_are_not_attachments(backend, factory):
+    logo = (b"image", b"png", None, b"<logo@x>", None, b"base64", 900, None, (b"inline", None), None, None)
+    no_cid = (b"image", b"png", None, None, None, b"base64", 900, None, (b"inline", (b"filename", b"photo.png")), None, None)
+    structure = multipart("related", text_leaf("html"), logo, no_cid)
+    factory.box.messages["INBOX"] = {30: Message(HEADERS, structure, {"1": b"<p>hi</p>"})}
+    assert search(backend)[0].attachments == 1
+    assert [a.filename for a in fetch(backend, uid=30).attachments] == ["photo.png"]
+
+
+def test_fallback_skips_inline_images_with_content_id(backend, factory):
+    raw = (b"Content-Type: multipart/related; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n"
+           b"--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nContent-ID: <logo@x>\r\n\r\nxx\r\n"
+           b"--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\nxx\r\n--b--\r\n")
+    factory.box.messages["INBOX"][31] = Message(HEADERS, None, raw=raw)
+    assert [a.filename for a in fetch(backend, uid=31).attachments] == ["a.pdf"]
+
+
+@pytest.mark.parametrize("value, expected", [
+    (b"utf-7''+AGkAbgB2AG8AaQBjAGU-.pdf", "+AGkAbgB2AG8AaQBjAGU-.pdf"),  # not decoded as UTF-7
+    (b"unicode_escape''\\u0041.pdf", "\\u0041.pdf"),
+    (b"iso-8859-1''caf%E9.pdf", "café.pdf"),
+    (b"utf-8''r%C3%A9sum%C3%A9.pdf", "résumé.pdf"),
+])
+def test_rfc2231_filename_charset_allowlisted(backend, factory, value, expected):
+    leaf = (b"application", b"pdf", None, None, None, b"base64", 10, None, (b"attachment", (b"filename*", value)), None, None)
+    factory.box.messages["INBOX"][32] = Message(HEADERS, multipart("mixed", text_leaf(), leaf), {"1": b"x"})
+    assert [a.filename for a in fetch(backend, uid=32).attachments] == [expected]
+
+
+# ---------------------------------------------------------------- folder listings (QA N5)
+
+
+def test_folder_listing_is_read_again_after_ten_minutes(backend, factory, clock):
+    search(backend)
+    clock.now += 200
+    search(backend)
+    clock.now += 200
+    search(backend)
+    clock.now += 250  # 650 s after the first LIST, idle under the reuse window each time
+    search(backend)
+    assert len(factory.made) == 1
+    assert [c[0] for c in factory.made[0].calls].count("list_folders") == 2
+
+
+def test_folder_created_after_the_cached_listing_is_found(backend, factory):
+    factory.box.folders = [f for f in factory.box.folders if f[2] != "Sent"]
+    search(backend)
+    factory.box.folders.append(((b"\\HasNoChildren", b"\\Sent"), b"/", "Sent"))
+    factory.box.messages["Sent"] = {}
+    search(backend, folder="sent")
+    assert [c[0] for c in factory.made[0].calls].count("list_folders") == 2
+
+
+# ---------------------------------------------------------------- login refusals (QA W4 / Security L3)
+
+
+def login_no(text: bytes) -> LoginError:
+    context = imaplib.IMAP4.error(text)
+    error = LoginError(str(context))
+    error.__context__ = context
+    return error
+
+
+@pytest.mark.parametrize("text", [
+    b"[UNAVAILABLE] Temporary authentication failure.",
+    b"[INUSE] Mailbox in use",
+    b"[LIMIT] Too many connections",
+    b"[SERVERBUG] Internal error",
+    b"[TRYLATER] busy",
+])
+def test_transient_login_refusal_is_unavailable_and_trips_nothing(backend, factory, text):
+    factory.next_fail = {"login": login_no(text)}
+    with pytest.raises(Unavailable) as refused:
+        search(backend)
+    assert not isinstance(refused.value, AuthFailed)
+    search(backend)  # the same password may try again at once
+    assert len(factory.made) == 2
+
+
+@pytest.mark.parametrize("text", [
+    b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+    b"[ALERT] Application-specific password required",
+    b"Login failed.",
+    b"[AUTHORIZATIONFAILED] not allowed",
+])
+def test_definite_login_rejection_trips_the_breaker(backend, factory, text):
+    factory.next_fail = {"login": login_no(text)}
+    with pytest.raises(AuthFailed) as first:
+        search(backend)
+    assert first.value.login_attempted is True
+    with pytest.raises(AuthFailed) as second:
+        search(backend)
+    assert second.value.login_attempted is False and len(factory.made) == 1
+
+
+# ---------------------------------------------------------------- abort while connecting (QA W3)
+
+
+def test_abort_reaches_a_connection_that_is_still_being_opened(factory):
+    backend = ImapBackend(client_factory=None)
+    opened = threading.Event()
+    sockets = []
+
+    def stalling_factory(host, port, implicit_tls, context, remaining, track):
+        sock = FakeSocketForConnect()
+        sockets.append(sock)
+        track(sock)
+        opened.set()
+        sock.closed.wait(5)  # a stalled TLS handshake or greeting
+        raise OSError("closed while connecting")
+
+    backend._factory = stalling_factory
+    errors = []
+    thread = threading.Thread(target=lambda: errors.append(_catch(lambda: search(backend))))
+    thread.start()
+    assert opened.wait(2)
+    backend.abort("plain")
+    thread.join(2)
+    assert not thread.is_alive() and sockets[0].closed.is_set()
+    assert isinstance(errors[0], (Unavailable, MailTimeout))
+    assert backend._active == {}
+
+
+def test_socket_tracked_after_abort_is_closed_at_once():
+    from app.imap_backend import _Connecting
+
+    handle = _Connecting("plain")
+    handle.shutdown()
+    sock = FakeSocketForConnect()
+    with pytest.raises(MailTimeout):
+        handle.track(sock)
+    assert sock.closed.is_set()
+
+
+class FakeSocketForConnect:
+    def __init__(self):
+        self.closed = threading.Event()
+
+    def shutdown(self, how):
+        self.closed.set()
+
+    def close(self):
+        self.closed.set()
+
+
+def _catch(fn):
+    try:
+        fn()
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+    return None
+
+
+# ---------------------------------------------------------------- library logging (Security L2)
+
+
+def test_imapclient_loggers_stay_at_warning_and_redacted_even_with_a_debug_root(monkeypatch, caplog):
+    monkeypatch.setenv("AWS_LAMBDA_LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", logging.DEBUG)
+    ImapBackend()
+    trace = logging.getLogger("imapclient.imaplib")
+    assert trace.getEffectiveLevel() == logging.WARNING
+    assert not trace.isEnabledFor(logging.DEBUG)
+    caplog.set_level(logging.DEBUG)  # even if a handler asks for everything
+    trace.debug("> b'A1 LOGIN user %s'", "pw-canary")
+    logging.getLogger("imapclient").warning("odd response %s", "Subject: canary")
+    assert "pw-canary" not in caplog.text and "Subject: canary" not in caplog.text
+
+
+def test_bounded_client_never_formats_a_protocol_trace():
+    from app.imap_backend import _discard
+
+    assert _discard("> b'A1 LOGIN u p'") is None
