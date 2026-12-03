@@ -5,7 +5,8 @@ owns**, over IMAP/SMTP with per-account app passwords, on AWS Lambda. **Public f
 (MIT): every committed file must be safe to publish.
 
 Status: early development. EML-001 (design) is done; EML-002 (skeleton: auth, config, credentials
-seam, audit, `list_accounts`) is in review. No mail is read yet (EML-003b).
+seam, audit, `list_accounts`) is merged; the EML-003a sanitiser is in review. No mail is read yet
+(EML-003b).
 
 ## Branching
 - **Main branch:** `master` (trunk-based; no dev branch). Feature branches `feature/EML-00N-desc`
@@ -177,7 +178,27 @@ Design: `docs/architecture/EML-001-architecture.md`. What exists (EML-002):
   `logs:CreateLogStream`/`PutLogEvents` on the function's own log group only; `ssm:GetParameter` on
   `<prefix>/*`; `kms:Decrypt` via SSM on `alias/aws/ssm` only; `secretsmanager:GetSecretValue` on
   the one secret ARN.
-- **Not built yet:** sanitiser (EML-003a), `ImapBackend` and read tools (EML-003b), drafts
+- **Untrusted content (EML-003a; pure functions, not yet called by a tool):** every email-derived
+  string goes through `sanitize.py` before it reaches a tool result; never concatenate raw header
+  or body text. `sanitize.py`: invisible-character stripping (Cc except `\n`/`\t`, Cf, Tags
+  block, variation selectors, private use, unassigned, fillers) and NFC; `neutralise_markers`
+  (rewrites the fence keyword in any form and every run of three `<`-like characters);
+  `fence` with a fresh 8-hex nonce per call (`<<<UNTRUSTED_EMAIL_CONTENT nonce=N ...>>>` ...
+  `<<<END_UNTRUSTED_EMAIL_CONTENT nonce=N>>>`); `parse_headers(raw, provider=, own_addresses=)`
+  -> `HeaderFields` (single line, capped: subject 150, mailbox 120 with the address never cut,
+  name 64; `auth` trusted only from the provider's authserv-id in `AUTHSERV_IDS`, else
+  `unverified`; `reply_to_differs`, `from_is_self`; `message_id` for server-side threading only);
+  `untrusted_metadata` puts every header-derived string under one `untrusted` key (the server
+  instructions name it as data); `render_body` (charset allowlist, input cap 1 MiB, HTML 256 KiB,
+  `max_chars`/`offset` paging, fenced); `attachment_list` (metadata only, 50 plus a count,
+  filenames 80). `html_text.py`: `html.parser` stripper with a linear pre-pass, hiding rules
+  (inline styles, `hidden`, closed `<details>`, tiny images' alt), browser-like implicit closes,
+  links as `text <https://host/path>` (24 path characters, real host); known gaps in its
+  docstring. `message_ids.py`: strict `alias.folder.uidvalidity.uid` (alias rule shared via
+  `accounts.ALIAS_BODY`). `validators.py`: tool-argument validators that raise
+  `InvalidArgument(argument=...)` and never echo values; `accounts.is_address` is public for them.
+  Everything is linear in its input; the tests time cap-sized worst cases.
+- **Not built yet:** `ImapBackend` and read tools (EML-003b), drafts
   (EML-004), Cognito and RFC 9728 metadata (EML-005).
 
 ## Dependencies

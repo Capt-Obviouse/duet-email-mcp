@@ -37,7 +37,8 @@ from .ssm_params import ParameterReader
 ACCOUNTS_PARAM = "accounts"
 CLIENT_LIMITS_PARAM = "client-limits"
 
-ALIAS_PATTERN = r"^[a-z0-9][a-z0-9-]{0,31}$"
+ALIAS_BODY = r"[a-z0-9][a-z0-9-]{0,31}"  # unanchored, for patterns that embed an alias
+ALIAS_PATTERN = rf"^{ALIAS_BODY}$"
 _ALIAS = re.compile(ALIAS_PATTERN)
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _HOST = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
@@ -215,11 +216,18 @@ def _tls(value: Any, what: str) -> str:
     return value
 
 
-def _address(value: Any) -> str:
+def is_address(value: Any) -> bool:
+    """One plain ``local@domain`` address (no display name, no comments, no quoting)."""
     if not isinstance(value, str) or len(value) > ADDRESS_MAX or value.count("@") != 1:
-        raise InvalidParameter("address must be one email address")
+        return False
     local, domain = value.split("@")
-    if not _LOCAL_PART.fullmatch(local) or not _HOST.fullmatch(domain) or "." not in domain:
+    return bool(
+        _LOCAL_PART.fullmatch(local) and len(domain) <= HOST_MAX and _HOST.fullmatch(domain) and "." in domain
+    )
+
+
+def _address(value: Any) -> str:
+    if not is_address(value):
         raise InvalidParameter("address must be one email address")
     return value
 
