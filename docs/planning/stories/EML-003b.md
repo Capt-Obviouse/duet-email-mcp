@@ -60,7 +60,7 @@ accounts at once while every byte of email stays fenced, capped untrusted data.
 - [x] CHANGELOG.md `[Unreleased]` updated
 
 ## Test Plan
-- Unit: `.venv/bin/python -m pytest tests/test_imap_backend.py tests/test_search_mapping.py tests/test_read_tools.py`
+- Unit: `.venv/bin/python -m pytest tests/test_imap_backend.py tests/test_imap_search.py tests/test_read_tools.py`
 - Full suite: `.venv/bin/python -m pytest`
 - Integration (needs Docker; starts and removes its own uniquely named Dovecot container on a
   random free port): `IMAP_IT=1 .venv/bin/python -m pytest tests/integration -q`
@@ -118,6 +118,14 @@ accounts at once while every byte of email stays fenced, capped untrusted data.
   `CAPABILITY`, `LOGIN`, `STARTTLS`, `LIST`, `EXAMINE`, `UID SEARCH`, `UID FETCH` with an
   allowlist of items (`UID`, `FLAGS`, `INTERNALDATE`, `RFC822.SIZE`, `BODYSTRUCTURE`,
   `BODY.PEEK[...]`), `NOOP` and `LOGOUT`.
+- **Login rejection is a tagged `NO` only**: imaplib raises its plain `error` with the server's
+  text for `NO`, `abort` for a lost connection and `LOGIN command error: BAD` for `BAD`, and
+  imapclient wraps each in `LoginError`. Only the first trips the breaker and makes the service
+  forget the cached password; the others are `unavailable` and may retry at once.
+- **A missing credential for one mailbox is `unavailable`** in `skipped` (all-account search) or the
+  error (one account); the other mailboxes still run.
+- **`IMAP_REUSE_SECONDS` is bounded to 0..3600**; anything else fails the cold start, like
+  `ENABLE_API_KEY`.
 - No template change: no new environment variable is required (`IMAP_REUSE_SECONDS` is read if
   set; the default 300 applies otherwise); outbound IMAP needs no IAM.
 

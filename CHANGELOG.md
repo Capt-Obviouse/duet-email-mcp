@@ -46,6 +46,26 @@ All notable changes to this project are documented here. The format follows
   - `message_ids.py`: strict `alias.folder.uidvalidity.uid` parser and formatter.
   - `validators.py`: argument validators for search, `get_message` and `create_draft`.
   - Hostile-mail fixtures and bounded random fuzz tests.
+- EML-003b IMAP read path:
+  - `ImapBackend` (`imapclient` 4.3.0, pinned with hashes): implicit TLS or STARTTLS, both
+    fail closed with certificate and host name checks and TLS 1.2 minimum; 8 s connect + login,
+    per-command timeouts bounded by the call's budget; a per-container connection cache with an
+    idle limit (`IMAP_REUSE_SECONDS`, default 300) and a `NOOP` probe, never reused after an error,
+    timeout or abort; a 600 s failed-login breaker per mailbox and password.
+  - Read only by construction: `EXAMINE` and `BODY.PEEK` through a guard that offers no write
+    command, so reading never marks mail as read.
+  - Folder resolution by configured name or RFC 6154 special-use flag; `UIDVALIDITY` in every id
+    (`stale_id` on a mismatch); fetch caps of 16 KiB (search headers), 64 KiB (message header)
+    and 256 KiB (one text part, or the whole-message fallback); attachments listed, never fetched.
+  - Search arguments built and quoted by our own code (`imap_search.py`): `X-GM-RAW` for Google
+    accounts, IMAP `SEARCH` elsewhere, UTF-8 literals for non-ASCII values.
+  - Tools `search_messages` (one account or all at once, newest first by arrival time) and
+    `get_message` (fenced plain-text body with paging, sanitised headers under `untrusted`,
+    attachment metadata), both `mail.read`.
+  - All-account fan-out: one thread per mailbox, 20 s deadline, slow mailboxes aborted, partial
+    results with `truncated`, `skipped` reasons and a note; audit lines record the alias, counts
+    and `partial`.
+  - Opt-in Dovecot integration tests (`IMAP_IT=1`) seeded with the hostile fixtures.
 
 ### Security
 - EML-002 review fixes: the credentials secret is created with no value, retained on deletion
@@ -99,3 +119,6 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - Recorded the EML-001 operator decisions (2026-11-19): optional reuse of an existing Cognito pool via `ExistingUserPoolId`, draft-only (no send tool planned), one JSON secret for credentials.
 - Backlog: EML-003 split into 003a, 003b and 003c; EML-002 grows to include account config, audit and `list_accounts`.
+- `HeaderFields` gains `from_more`; `untrusted_metadata` shows the sender's `Date` as
+  `sent_date`. Search filters are named `sender` and `recipient` (not `from`/`to`) [EML-003b].
+- `MailBackend` gains `abort(alias)`; `MessageDetail` gains `internal_date` [EML-003b].
